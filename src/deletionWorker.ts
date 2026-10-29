@@ -1,4 +1,4 @@
-import { jetstream } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { UUID } from "uuidv7";
 import type { Pool, RowDataPacket } from "mysql2/promise";
@@ -11,6 +11,7 @@ interface PendingDeletion extends RowDataPacket { event_id: string; request_id: 
 export interface DeletionResult { event_id: string; request_id: string; service: "core" | "batch" | "notify"; status: "completed" | "retry"; occurred_at: string }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const deletionResultSubject = "app.account.deletion_result.v1";
 
 export function parseDeletionResult(value: unknown): DeletionResult {
   if (typeof value !== "object" || value === null) throw new Error("invalid_deletion_ack");
@@ -43,6 +44,42 @@ export async function superviseDeletionResults<T>(
     }
     if (!isStopped()) await wait();
   }
+}
+
+export async function getOrCreateDeletionResultConsumer(
+  manager: Awaited<ReturnType<typeof jetstreamManager>>,
+  js: ReturnType<typeof jetstream>,
+  stream: string,
+  durable: string,
+) {
+  let consumer;
+  try {
+    consumer = await js.consumers.get(stream, durable);
+  } catch {
+    // Verify the stream exists first. Auth owns only its result durable and
+    // must never create or modify the shared lifecycle stream itself.
+    await manager.streams.info(stream);
+    try {
+      await manager.consumers.add(stream, {
+        durable_name: durable,
+        ack_policy: AckPolicy.Explicit,
+        deliver_policy: DeliverPolicy.All,
+        filter_subject: deletionResultSubject,
+        ack_wait: 30_000_000_000,
+        max_deliver: -1,
+      });
+    } catch {
+      // Another auth replica may have created this durable concurrently.
+    }
+    consumer = await js.consumers.get(stream, durable);
+  }
+
+  const config = (await consumer.info()).config;
+  if (config.durable_name !== durable || config.filter_subject !== deletionResultSubject ||
+      config.ack_policy !== AckPolicy.Explicit || config.deliver_subject || config.filter_subjects?.length) {
+    throw new Error("auth_deletion_result_consumer_config_mismatch");
+  }
+  return consumer;
 }
 
 async function publishPending(pool: Pool, js: ReturnType<typeof jetstream>): Promise<void> {
@@ -134,7 +171,8 @@ export async function startDeletionWorker(pool: Pool, redis: Redis, natsUrl = pr
       if (nc?.isClosed()) { nc = undefined; js = undefined; }
       nc ??= await connect({ servers: natsUrl, name: "svc-auth-account-lifecycle" });
       js = jetstream(nc);
-      const messages = await (await js.consumers.get(stream, durable)).consume({ max_messages: 10 });
+      const manager = await jetstreamManager(nc);
+      const messages = await (await getOrCreateDeletionResultConsumer(manager, js, stream, durable)).consume({ max_messages: 10 });
       activeMessages = messages;
       return messages;
     },

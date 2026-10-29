@@ -194,7 +194,7 @@ Public registration defaults to verified mode and fails closed unless these sett
 
 - `SMTP_URL`, `SMTP_FROM`, `AUTH_MAIL_ENCRYPTION_KEY` (base64-encoded 32-byte key), and `WEB_APP_URL`.
 - Set `AUTH_REGISTRATION_MODE=demo` only for an explicitly isolated local/internal demo; it skips email confirmation.
-- `NATS_URL` publishes deletion requests and consumes durable deletion ACKs from `ACCOUNT_LIFECYCLE` (override with `ACCOUNT_LIFECYCLE_STREAM` and `AUTH_DELETION_RESULT_DURABLE`). Provision the stream, `app.account.>` subjects, durable consumer, and service ACLs before accepting deletions.
+- `NATS_URL` publishes deletion requests and consumes durable deletion ACKs from the existing `ACCOUNT_LIFECYCLE` stream (override with `ACCOUNT_LIFECYCLE_STREAM` and `AUTH_DELETION_RESULT_DURABLE`). Provision the stream with `app.account.>` subjects and service ACLs before accepting deletions. Auth creates only its named result durable (`auth-deletion-results` by default), filtered to `app.account.deletion_result.v1`, with explicit ACK and unlimited redelivery; its NATS identity needs publish permission on the request subject and stream/consumer info-create plus durable pull permissions. Auth does not create the shared stream.
 - `INTERNAL_SERVICE_TOKEN` protects internal account-state checks. `OPERATOR_TOKENS_JSON` is a JSON object mapping operator actor names to unique bearer tokens of at least 32 characters, for example `{"security-operator":"<secret>"}`.
 
 Verification/reset tokens are only present in the encrypted mail outbox and outbound email. Links carry tokens in the URL fragment; the confirmation request sends the token in the POST body. Deletion receipts are supplied via `X-Deletion-Receipt`, never in a URL.
