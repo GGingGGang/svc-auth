@@ -24,8 +24,6 @@
 
 ## 서비스 계약
 
-root에 다음 additive 계약안을 전달했고 root가 전체 `PLAN.md`의 기록 및 Core/Web 동기화를 담당한다.
-
 - `GET /account` → Bearer 필요, 본인 `{id,email,display_name,timezone}` 반환.
 - `PATCH /account` → `{display_name?,timezone?}` 중 하나 이상, 잘못된 값·추가 필드는 400, 성공 시 갱신된 본인 프로필 200.
 - `POST /password/change` → Bearer와 `{current_password,new_password}`; 현재 비밀번호 오류 401, 새 비밀번호 정책 위반 400, rate-limit 초과 429 + `Retry-After`, 성공 204.
@@ -74,3 +72,9 @@ root에 다음 additive 계약안을 전달했고 root가 전체 `PLAN.md`의 �
 - SMTP 환경은 테스트용 로컬 URL만 설정하고 메일 worker를 시작하지 않는다. 확인/재설정 token은 DB의 암호화된 outbox에서 테스트 key로 복호화하며 실제 SMTP 접속/메일 전송은 없다.
 - 로컬에서는 Testcontainers runtime 부재로 통합 suite를 실행하지 못했으나, 이후 [CI run 40834522751](https://github.com/GGingGGang/svc-auth/actions/runs/40834522751) / [job 123316076080](https://github.com/GGingGGang/svc-auth/actions/runs/40834522751/job/123316076080)이 SUCCESS로 완료됐다: 단위 테스트 13 files/43 tests, 통합 테스트 5 files/35 tests(이 lifecycle 통합 시나리오 3개 포함). 이에 따라 이전 로컬 미실행 caveat은 MySQL/Redis 통합 테스트 상태로는 대체됐다. `npm run build`, `npx tsc --noEmit`, strict integration-test typecheck, `git diff --check`도 통과했다.
 - 추가로 deletion publish 실패 후 lease 해제하던 경로가 오류를 삼켜 경고 logger에 도달하지 않던 문제를 고쳤다. lease 해제 후 오류를 다시 던져 안전한 코드형 경고가 남으며, 이벤트 payload와 접속 정보를 로그에 포함하지 않는다.
+
+### 2026-10-29 최신 로컬 검증: result durable bootstrap
+
+- `4fea4b6`에서 Auth가 기존 `ACCOUNT_LIFECYCLE` stream을 확인한 뒤 자기 결과 durable만 생성하도록 했다. 기본 filter는 `app.account.deletion_result.v1`, ACK는 explicit, 재전달은 무제한이다. 기존 durable 설정이 durable name/filter/ACK 정책과 맞지 않으면 소비를 거부한다. shared stream과 다른 서비스 consumer는 생성하지 않는다.
+- mock 회귀로 durable 없음→기존 stream 확인→durable 생성→ACK 소비, 그리고 기존 durable 계약 불일치를 확인했다. README와 이 로그의 NATS 권한 안내도 자체 durable 생성 권한으로 맞췄다.
+- 최신 변경 후 로컬 `npm test`: 13개 파일, 45개 테스트 통과. `npm run build`, `npx tsc --noEmit`, `git diff --check` 통과. 이전 `4fea4b6` 이전 commit의 CI 결과는 성공으로 기록되어 있으나 이 최신 변경을 포함한 CI는 아직 실행하지 않았다. 이 변경은 push하지 않았다.
