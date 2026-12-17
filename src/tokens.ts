@@ -37,6 +37,7 @@ interface RefreshRecord {
 
 export interface SessionSummary {
   family_id: string;
+  label?: string;
   created_at: string;
   last_active_at: string;
   is_current: boolean;
@@ -95,15 +96,17 @@ const ISSUE_LUA = `
 local record = cjson.decode(ARGV[1])
 local raw = redis.call('GET', KEYS[3])
 local createdAt = record.issued_at
+local label
 if raw then
   local session = cjson.decode(raw)
   if session.user_id ~= record.user_id then return redis.error_reply('family owner mismatch') end
   createdAt = session.created_at
+  label = session.label
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 redis.call('SADD', KEYS[2], ARGV[3])
 redis.call('EXPIRE', KEYS[2], ARGV[2])
-redis.call('SET', KEYS[3], cjson.encode({user_id=record.user_id, created_at=createdAt, last_active_at=record.issued_at, credential_version=record.credential_version}), 'EX', ARGV[2])
+redis.call('SET', KEYS[3], cjson.encode({user_id=record.user_id, created_at=createdAt, last_active_at=record.issued_at, credential_version=record.credential_version, label=label}), 'EX', ARGV[2])
 redis.call('SADD', KEYS[4], record.family_id)
 redis.call('EXPIRE', KEYS[4], ARGV[2])
 return 1
@@ -183,8 +186,13 @@ redis.call('SET', KEYS[2], cjson.encode({user_id=record.user_id, family_id=recor
 redis.call('SADD', family, ARGV[4])
 redis.call('EXPIRE', family, ARGV[2])
 local sessionRaw = redis.call('GET', session)
-local createdAt = sessionRaw and cjson.decode(sessionRaw).created_at or ARGV[3]
-redis.call('SET', session, cjson.encode({user_id=record.user_id, created_at=createdAt, last_active_at=ARGV[3], credential_version=credentialVersion}), 'EX', ARGV[2])
+local previous = sessionRaw and cjson.decode(sessionRaw)
+local metadata = {user_id=record.user_id, created_at=ARGV[3], last_active_at=ARGV[3], credential_version=credentialVersion}
+if previous and previous.user_id == record.user_id then
+  metadata.created_at = previous.created_at or ARGV[3]
+  metadata.label = previous.label
+end
+redis.call('SET', session, cjson.encode(metadata), 'EX', ARGV[2])
 redis.call('SADD', index, record.family_id)
 redis.call('EXPIRE', index, ARGV[2])
 return {1, record.user_id, credentialVersion, record.family_id}
@@ -263,7 +271,7 @@ for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
       if ttl == -2 or ttl == 0 then
         redis.call('SREM', KEYS[1], id)
       else
-        table.insert(rows, {id, session.created_at, session.last_active_at, ttl > 0 and nowMs + ttl or -1})
+        table.insert(rows, {id, session.created_at, session.last_active_at, ttl > 0 and nowMs + ttl or -1, session.label})
       end
     end
   end
@@ -273,12 +281,36 @@ return rows
 
 export async function listSessions(redis: Redis, userId: string, credentialVersion = 0, currentSessionId?: string): Promise<SessionSummary[]> {
   const rows = await redis.eval(LIST_SESSIONS_LUA, 1, userFamKey(userId), userId, credentialVersion) as
-    Array<[string, string, string, number]>;
-  const sessions = rows.map(([family_id, created_at, last_active_at, expiresAt]) => ({
+    Array<[string, string, string, number, string?]>;
+  const sessions = rows.map(([family_id, created_at, last_active_at, expiresAt, label]) => ({
     family_id, created_at, last_active_at, is_current: family_id === currentSessionId,
+    ...(typeof label === "string" ? { label } : {}),
     ...(expiresAt > 0 && expiresAt <= 8.64e15 ? { refresh_expires_at: new Date(expiresAt).toISOString() } : {}),
   }));
   return sessions.sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+}
+
+// Check the live family and update only its metadata in one turn. Empty
+// strings are invalid labels, so the empty argument unambiguously clears it.
+const LABEL_SESSION_LUA = `
+if redis.call('SISMEMBER', KEYS[3], ARGV[2]) == 0 then return 0 end
+if redis.call('PTTL', KEYS[1]) <= 0 or redis.call('PTTL', KEYS[2]) <= 0 then return 0 end
+local raw = redis.call('GET', KEYS[2])
+if not raw then return 0 end
+local session = cjson.decode(raw)
+local version = session.credential_version
+if version == nil then version = 0 end
+if session.user_id ~= ARGV[1] or version ~= tonumber(ARGV[3]) then return 0 end
+session.label = ARGV[4] ~= '' and ARGV[4] or nil
+return redis.call('SET', KEYS[2], cjson.encode(session), 'XX', 'KEEPTTL') and 1 or 0
+`;
+
+export async function labelSessionForUser(
+  redis: Redis, userId: string, familyId: string, credentialVersion: number, label: string | null,
+): Promise<boolean> {
+  const updated = await redis.eval(LABEL_SESSION_LUA, 3, familyKey(familyId), sessionKey(familyId),
+    userFamKey(userId), userId, familyId, credentialVersion, label ?? "");
+  return Number(updated) === 1;
 }
 
 export async function revokeOtherSessions(redis: Redis, userId: string, currentSessionId: string | undefined, credentialVersion: number): Promise<number> {

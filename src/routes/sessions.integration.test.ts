@@ -15,7 +15,7 @@ import { issueTokenPair, listSessions, refreshTokenOwner, revokeSessionForUser, 
 const stubPool = { query: async () => [[{ credential_version: 0 }], []] } as unknown as Pool;
 const tokenEnv: TokenEnv = { issuer: "auth.test", accessTtlSeconds: 3600, refreshTtlSeconds: 1_209_600 };
 
-describe("session management (GET/DELETE /sessions)", () => {
+describe("session management (GET/PATCH/DELETE /sessions)", () => {
   let redisContainer: StartedRedisContainer;
   let redis: Redis;
   let signingKey: SigningKey;
@@ -47,6 +47,59 @@ describe("session management (GET/DELETE /sessions)", () => {
   it("requires a bearer token", async () => {
     const response = await app.inject({ method: "GET", url: "/sessions" });
     expect(response.statusCode).toBe(401);
+  });
+
+  it("labels a legacy session without touching activity or expiry, preserves it on rotation and clears it", async () => {
+    const userId = "label-owner";
+    const pair = await issueTokenPair({ redis, signingKey, tokenEnv, userId });
+    const { familyId } = (await refreshTokenOwner(redis, pair.refreshToken))!;
+    const headers = { authorization: `Bearer ${pair.accessToken}` };
+    const patch = (label: string | null) => app.inject({
+      method: "PATCH", url: `/sessions/${familyId}`, headers, payload: { label },
+    });
+    const get = async () => (await app.inject({ method: "GET", url: "/sessions", headers })).json().sessions[0];
+    const session = `auth:session:${familyId}`;
+    const meta = JSON.parse((await redis.get(session))!);
+    delete meta.credential_version;
+    await redis.set(session, JSON.stringify(meta), "PX", 60_000);
+    const keys = [session, `auth:rtfam:${familyId}`, `auth:userfam:${userId}`];
+    const expiries = () => Promise.all(keys.map(key => redis.call("PEXPIRETIME", key)));
+    const before = await expiries();
+    expect(await get()).not.toHaveProperty("label");
+    expect((await patch("  내 기기 📱  ")).json()).toEqual({ family_id: familyId, label: "내 기기 📱" });
+    expect(await expiries()).toEqual(before);
+    expect(await get()).toMatchObject({ last_active_at: meta.last_active_at, label: "내 기기 📱", is_current: true });
+    expect((await rotateRefreshToken({ redis, signingKey, tokenEnv, refreshToken: pair.refreshToken })).ok).toBe(true);
+    expect(await get()).toMatchObject({ label: "내 기기 📱", created_at: meta.created_at });
+    expect((await patch(null)).json()).toEqual({ family_id: familyId, label: null });
+    expect(await get()).not.toHaveProperty("label");
+    await Promise.all([patch("기기"), revokeSessionForUser(redis, userId, familyId)]);
+    expect((await patch("재시도")).statusCode).toBe(404);
+    expect(await redis.exists(session)).toBe(0);
+  });
+
+  it("hides foreign, stale, missing and expired families from label writes", async () => {
+    const userId = "alice";
+    const headers = { authorization: `Bearer ${await bearer(userId)}` };
+    const denied = async (id: string) => {
+      const response = await app.inject({ method: "PATCH", url: `/sessions/${id}`, headers, payload: { label: "private" } });
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({ error: "not_found" });
+    };
+    await denied("missing");
+    for (const [id, owner, version] of [["foreign", "bob", 0], ["new", userId, 1], ["expired", userId, 0]] as const) {
+      await issueTokenPair({ redis, signingKey, tokenEnv, userId: owner, familyId: id, credentialVersion: version });
+      const key = `auth:session:${id}`;
+      const before = await redis.get(key);
+      if (id === "foreign") await redis.sadd("auth:userfam:alice", id);
+      if (id === "expired") {
+        await redis.persist(`auth:rtfam:${id}`);
+        await denied(id);
+        await redis.pexpire(`auth:rtfam:${id}`, 0);
+      }
+      await denied(id);
+      expect(await redis.get(key)).toBe(before);
+    }
   });
 
   it("lists only the caller's own sessions, one per login", async () => {

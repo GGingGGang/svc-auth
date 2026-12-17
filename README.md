@@ -24,6 +24,7 @@ k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) �
 | POST | `/logout` | `{refresh_token}` → 토큰이 속한 family 전체를 Redis 에서 폐기. 알 수 없는 토큰이어도 204 (idempotent) |
 | GET | `/.well-known/jwks.json` | ES256 공개키 JWK set. `Cache-Control: max-age=3600`. `kid` 는 키의 RFC 7638 JWK thumbprint |
 | GET | `/sessions` | `Authorization: Bearer <access-token>` 필수 → 호출자의 활성 세션(로그인/기기) 목록 |
+| PATCH | `/sessions/{familyId}` | Bearer 인증 후 본인 세션 별명 설정·삭제. `{"label":"내 노트북"}` 또는 `{"label":null}` → 200 `{family_id,label}` |
 | DELETE | `/sessions/{familyId}` | `Authorization: Bearer <access-token>` 필수 → 해당 세션 강제 로그아웃(refresh family 폐기). 소유자 아닌 family_id 는 404 |
 | GET | `/account` | `Authorization: Bearer <access-token>` 필수 → 본인 이메일·표시 이름·시간대 조회 |
 | PATCH | `/account` | 본인 `display_name` 및/또는 `timezone` 수정. 잘못된 값은 400 |
@@ -113,7 +114,9 @@ OTEL_EXPORTER_OTLP_PROTOCOL=grpc       # OTLPTraceExporter(grpc) 고정
 - **세션 = refresh token family**: 로그인마다 새 family 가 시작되므로(`src/tokens.ts` `issueTokenPair`) family 하나가 사실상 기기/로그인 하나. `auth:session:<family_id>`(`{user_id, created_at, last_active_at}`, family 와 동일한 sliding TTL)에 메타데이터를, `auth:userfam:<user_id>`(Set)에 "이 유저의 family 목록" 역인덱스를 함께 유지한다 — refresh 회전마다 `last_active_at` 만 갱신되고 `created_at`(최초 로그인 시각)은 유지된다.
 - **GET /sessions**는 본인과 인증 버전이 일치하는 활성 세션을 최근 활동순으로 반환한다. `is_current`는 JWT `sid`와 비교하며, `sid`가 없으면 모두 false다. 선택 필드 `refresh_expires_at`은 조회 당시의 갱신 만료 예정 시각이다(UTC, 예 `2026-12-18T12:30:00.000Z`). 갱신 성공 시 연장되며 access JWT 만료 시각과 별개다.
 - Redis Lua에서 서버 시각과 `auth:rtfam:<family_id>`의 PTTL을 함께 조회한다. TTL이 설정되지 않은 family는 만료 필드만 생략한다. 사라진 family 또는 세션, 다른 소유자의 항목은 호출자 인덱스에서 제거한다. 더 높은 인증 버전의 세션은 유지하고 응답에서 제외한다.
-- **DELETE /sessions/{familyId}**: `revokeFamily`(기존 `/logout`이 이미 쓰던 함수)를 재사용 — 특정 refresh 토큰 없이도 다른 기기를 지목해 강제 로그아웃할 수 있게 한 것뿐, 폐기 메커니즘 자체는 동일하다. 호출자 소유가 아닌 family_id 는 404(존재 여부 미노출).
+- **PATCH /sessions/{familyId}**는 현재 기기 또는 본인의 다른 활성 세션에 별명을 붙인다. 앞뒤 공백을 제거한 뒤 유니코드 코드포인트 1~40개를 허용한다. 제어문자·개행·양방향 제어문자, 빈 문자열, 추가 필드 등 잘못된 요청은 400, 인증 실패는 401, 타인·미존재·만료·폐기 또는 유효한 만료 시간을 확인할 수 없는 세션은 404다.
+- 별명은 Redis 세션 메타데이터에만 저장한다. 설정 시 `GET /sessions` 항목에 `label`이 추가되고, `null`로 삭제하면 PATCH 응답에는 `label: null`이 반환되며 목록에서는 필드가 생략된다. 변경은 활동 시각과 만료 시간을 유지한다. 갱신 시 별명은 유지되며 새 로그인에는 이어지지 않는다. 별명을 유지하려면 모든 auth 인스턴스를 업데이트한 뒤 UI를 활성화한다.
+- **DELETE /sessions/{familyId}**는 소유자와 인증 버전을 확인한 뒤 해당 세션의 갱신 권한과 메타데이터를 함께 폐기한다. 호출자 소유가 아닌 family_id는 404를 반환한다.
 - **한계**: 세션 강제 로그아웃은 refresh 만 폐기하므로 이미 발급된 access 토큰은 `ACCESS_TTL` 까지 남는다. 비밀번호 변경은 `credential_version` 을 올리고 `/introspect` 가 현재 버전과 대조하므로 Core 의 다음 요청에서 이전 access token 을 거절한다.
 
 `src/accessAuth.test.ts` 가 자체 검증 로직을(주 키/보조 키/서명자 불일치/잘못된 토큰 4케이스) Docker 없이 검증하고, `src/routes/sessions.integration.test.ts` 가 Redis testcontainers 로 목록 스코핑·회전 시 세션 미증식·강제 로그아웃 후 refresh 차단·타인 세션 폐기 시도 404 를 검증한다(MySQL 은 불요 — `issueTokenPair` 를 `/login` 대신 직접 호출해 로그인을 흉내낸다).
