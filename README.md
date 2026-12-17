@@ -111,7 +111,8 @@ OTEL_EXPORTER_OTLP_PROTOCOL=grpc       # OTLPTraceExporter(grpc) 고정
 `GET /sessions` / `DELETE /sessions/{familyId}` (`src/routes/sessions.ts`)은 `Authorization: Bearer <access-token>` 로 인증한다 — auth 가 자기 자신이 발급한 access 토큰을 검증하는 유일한 경로(`src/accessAuth.ts`, `jose.jwtVerify` 로 로컬 공개키 검증, core 처럼 JWKS 왕복은 안 함). `aud` 검증은 의도적으로 생략 — `aud=core` 로 발급된 토큰이라도 issuer 인 auth 자신이 자기 토큰을 들여다보는 것이므로 다른 relying party 로의 재생 방지라는 `aud` 의 존재 이유와 무관하다. 키 회전 중에도 끊기지 않도록 `signingKey`뿐 아니라 `secondaryKey`(설정된 경우)로도 검증을 시도한다.
 
 - **세션 = refresh token family**: 로그인마다 새 family 가 시작되므로(`src/tokens.ts` `issueTokenPair`) family 하나가 사실상 기기/로그인 하나. `auth:session:<family_id>`(`{user_id, created_at, last_active_at}`, family 와 동일한 sliding TTL)에 메타데이터를, `auth:userfam:<user_id>`(Set)에 "이 유저의 family 목록" 역인덱스를 함께 유지한다 — refresh 회전마다 `last_active_at` 만 갱신되고 `created_at`(최초 로그인 시각)은 유지된다.
-- **GET /sessions**: `auth:userfam:<user_id>` 를 순회해 세션 목록을 반환. 인덱스에는 있지만 세션 키가 이미 만료된 항목은 그 자리에서 제거(self-heal).
+- **GET /sessions**는 본인과 인증 버전이 일치하는 활성 세션을 최근 활동순으로 반환한다. `is_current`는 JWT `sid`와 비교하며, `sid`가 없으면 모두 false다. 선택 필드 `refresh_expires_at`은 조회 당시의 갱신 만료 예정 시각이다(UTC, 예 `2026-12-18T12:30:00.000Z`). 갱신 성공 시 연장되며 access JWT 만료 시각과 별개다.
+- Redis Lua에서 서버 시각과 `auth:rtfam:<family_id>`의 PTTL을 함께 조회한다. TTL이 설정되지 않은 family는 만료 필드만 생략한다. 사라진 family 또는 세션, 다른 소유자의 항목은 호출자 인덱스에서 제거한다. 더 높은 인증 버전의 세션은 유지하고 응답에서 제외한다.
 - **DELETE /sessions/{familyId}**: `revokeFamily`(기존 `/logout`이 이미 쓰던 함수)를 재사용 — 특정 refresh 토큰 없이도 다른 기기를 지목해 강제 로그아웃할 수 있게 한 것뿐, 폐기 메커니즘 자체는 동일하다. 호출자 소유가 아닌 family_id 는 404(존재 여부 미노출).
 - **한계**: 세션 강제 로그아웃은 refresh 만 폐기하므로 이미 발급된 access 토큰은 `ACCESS_TTL` 까지 남는다. 비밀번호 변경은 `credential_version` 을 올리고 `/introspect` 가 현재 버전과 대조하므로 Core 의 다음 요청에서 이전 access token 을 거절한다.
 
