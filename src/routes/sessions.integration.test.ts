@@ -47,6 +47,41 @@ describe("session management (GET/PATCH/DELETE /sessions)", () => {
     return signAccessToken(userId, signingKey, tokenEnv).then((r) => r.token);
   }
 
+  it("keeps a live family revocable after GET /sessions loses its metadata without touching foreign sessions", async () => {
+    const issue = (familyId: string, userId = "alice") =>
+      issueTokenPair({ redis, signingKey, tokenEnv, userId, familyId });
+    const current = await issue("current");
+    const visible = await issue("visible");
+    const hidden = await issue("hidden");
+    const foreign = await issue("foreign", "bob");
+    const foreignHidden = await issue("foreign-hidden", "bob");
+    await redis.del("auth:session:hidden", "auth:session:foreign-hidden");
+    await redis.sadd("auth:userfam:alice", "foreign", "foreign-hidden", "expired");
+    await redis.pexpire("auth:rtfam:hidden", 60_000);
+    const headers = { authorization: `Bearer ${current.accessToken}` };
+    const listed = await app.inject({ method: "GET", url: "/sessions", headers });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().sessions.map((s: { family_id: string }) => s.family_id).sort()).toEqual(["current", "visible"]);
+    expect((await redis.smembers("auth:userfam:alice")).sort()).toEqual(["current", "hidden", "visible"]);
+    expect(await redis.exists("auth:session:hidden")).toBe(0);
+    const ttl = await redis.pttl("auth:rtfam:hidden");
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(60_000);
+
+    const revoked = await app.inject({ method: "POST", url: "/sessions/revoke-others", headers });
+    expect(revoked.statusCode).toBe(204);
+    expect(await redis.smembers("auth:userfam:alice")).toEqual(["current"]);
+    expect((await redis.smembers("auth:userfam:bob")).sort()).toEqual(["foreign", "foreign-hidden"]);
+    const refresh = async (pair: typeof current) => (await app.inject({
+      method: "POST", url: "/refresh", payload: { refresh_token: pair.refreshToken },
+    })).statusCode;
+    expect(await refresh(hidden)).toBe(401);
+    expect(await refresh(visible)).toBe(401);
+    expect(await refresh(current)).toBe(200);
+    expect(await refresh(foreign)).toBe(200);
+    expect(await refresh(foreignHidden)).toBe(200);
+  });
+
   it.each(["all", "before", "others"])("scopes %s cleanup to owned families even with stale index entries", async mode => {
     const issue = (familyId: string, userId = "alice", credentialVersion = 0) =>
       issueTokenPair({ redis, signingKey, tokenEnv, userId, familyId, credentialVersion });

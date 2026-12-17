@@ -5,6 +5,10 @@
 MSA 인증 서비스 — 사용자 등록 / 로그인 / 세션 / 토큰 발급. Node.js 22 / TypeScript / Fastify 5.
 k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/auth/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 
+## Planned 2026.12.18.2
+
+통합 테스트는 MySQL 8 컨테이너가 발급한 CA로 TLS 연결을 검증합니다. 세션 목록에서 부가 정보가 없는 기기는 숨기고, 소유권을 확인한 뒤 **다른 기기 로그아웃** 대상으로 유지합니다.
+
 ## Planned 2026.12.18.1
 
 - 기본 계획 시간에 `if_version`을 지정하면 다른 기기에서 변경한 값을 덮어쓰지 않고 412를 반환한다. 이전 클라이언트의 요청도 계속 처리한다.

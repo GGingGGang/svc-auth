@@ -243,9 +243,26 @@ export async function logoutByRefreshToken(redis: Redis, refreshToken: string): 
   await revokeFamily(redis, record.family_id);
 }
 
+// A missing session key does not invalidate refresh tokens. Keep their
+// family reachable for bulk revocation without recreating metadata or TTLs.
+const REFRESH_FAMILY_RECORD_LUA = `
+local function refreshFamilyRecord(id, family)
+  local members = redis.call('SMEMBERS', family)
+  for _, member in ipairs(members) do
+    local token = redis.call('GET', 'auth:refresh:' .. member)
+    if token then
+      local refresh = cjson.decode(token)
+      if refresh.family_id == id then return refresh, members end
+    end
+  end
+  return nil, members
+end
+`;
+
 // Snapshot ownership, metadata and family expiry in the same Redis turn as
 // cleanup. Never revoke a foreign or newer login from a stale reverse index.
 const LIST_SESSIONS_LUA = `
+${REFRESH_FAMILY_RECORD_LUA}
 local now = redis.call('TIME')
 local nowMs = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 local requested = tonumber(ARGV[2])
@@ -254,7 +271,12 @@ for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
   local key = 'auth:session:' .. id
   local raw = redis.call('GET', key)
   local session = raw and cjson.decode(raw)
-  if not session or session.user_id ~= ARGV[1] then
+  if not session then
+    local refresh = refreshFamilyRecord(id, 'auth:rtfam:' .. id)
+    if not refresh or refresh.user_id ~= ARGV[1] then
+      redis.call('SREM', KEYS[1], id)
+    end
+  elseif session.user_id ~= ARGV[1] then
     redis.call('SREM', KEYS[1], id)
   else
     local family = 'auth:rtfam:' .. id
@@ -317,6 +339,7 @@ export async function labelSessionForUser(
 // can expire independently; all refresh records in a family share its owner
 // and credential version. Check and clean up in the same Redis turn.
 const REVOKE_INDEXED_LUA = `
+${REFRESH_FAMILY_RECORD_LUA}
 local owner, mode, version, keep = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
 local function shouldRevoke(record)
   if mode == 'all' then return true end
@@ -335,17 +358,7 @@ for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
     local record = raw and cjson.decode(raw)
     local members
     if not record then
-      members = redis.call('SMEMBERS', family)
-      for _, member in ipairs(members) do
-        local token = redis.call('GET', 'auth:refresh:' .. member)
-        if token then
-          local refresh = cjson.decode(token)
-          if refresh.family_id == id then
-            record = refresh
-            break
-          end
-        end
-      end
+      record, members = refreshFamilyRecord(id, family)
     end
     if not record or record.user_id ~= owner then
       redis.call('SREM', KEYS[1], id)
