@@ -35,22 +35,12 @@ interface RefreshRecord {
   credential_version: number;
 }
 
-// SessionRecord is the 5M session-management addition (../PLAN.md §7 "세션
-// 관리 API") — one row per refresh family, i.e. per login ("device"). It's
-// metadata alongside the family, not a replacement for it: RefreshRecord
-// stays the source of truth for whether a specific refresh token is valid.
-interface SessionRecord {
-  user_id: string;
-  created_at: string; // first login that started this family — never changes across rotations
-  last_active_at: string; // bumped on every rotation
-  credential_version: number;
-}
-
 export interface SessionSummary {
   family_id: string;
   created_at: string;
   last_active_at: string;
   is_current: boolean;
+  refresh_expires_at?: string;
 }
 
 function refreshKey(hash: string): string {
@@ -99,43 +89,25 @@ export async function signAccessToken(
   return { token, expiresIn: tokenEnv.accessTtlSeconds };
 }
 
-async function storeRefreshToken(
-  redis: Redis,
-  record: RefreshRecord,
-  hash: string,
-  ttlSeconds: number,
-): Promise<void> {
-  await redis.set(refreshKey(hash), JSON.stringify(record), "EX", ttlSeconds);
-  await redis.sadd(familyKey(record.family_id), hash);
-  await redis.expire(familyKey(record.family_id), ttlSeconds);
-}
-
-// touchSession keeps auth:session:<family> and the auth:userfam:<user>
-// reverse index in step with the family's sliding TTL — called on every
-// issueTokenPair (fresh login AND rotation) so a session's last_active_at
-// reflects actual use and its entry never expires out from under an
-// otherwise-still-valid family.
-async function touchSession(
-  redis: Redis,
-  familyId: string,
-  userId: string,
-  now: string,
-  isNewFamily: boolean,
-  ttlSeconds: number,
-  credentialVersion: number,
-): Promise<void> {
-  let createdAt = now;
-  if (!isNewFamily) {
-    const raw = await redis.get(sessionKey(familyId));
-    if (raw) {
-      createdAt = (JSON.parse(raw) as SessionRecord).created_at;
-    }
-  }
-  const session: SessionRecord = { user_id: userId, created_at: createdAt, last_active_at: now, credential_version: credentialVersion };
-  await redis.set(sessionKey(familyId), JSON.stringify(session), "EX", ttlSeconds);
-  await redis.sadd(userFamKey(userId), familyId);
-  await redis.expire(userFamKey(userId), ttlSeconds);
-}
+// Start the refresh token, family and metadata on the same Redis clock tick,
+// as ROTATE_LUA does. Separate EXPIRE calls can outlive the token itself.
+const ISSUE_LUA = `
+local record = cjson.decode(ARGV[1])
+local raw = redis.call('GET', KEYS[3])
+local createdAt = record.issued_at
+if raw then
+  local session = cjson.decode(raw)
+  if session.user_id ~= record.user_id then return redis.error_reply('family owner mismatch') end
+  createdAt = session.created_at
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[3], cjson.encode({user_id=record.user_id, created_at=createdAt, last_active_at=record.issued_at, credential_version=record.credential_version}), 'EX', ARGV[2])
+redis.call('SADD', KEYS[4], record.family_id)
+redis.call('EXPIRE', KEYS[4], ARGV[2])
+return 1
+`;
 
 export interface IssueTokenPairParams {
   redis: Redis;
@@ -151,15 +123,14 @@ export interface IssueTokenPairParams {
 export async function issueTokenPair(params: IssueTokenPairParams): Promise<TokenPair> {
   const { redis, signingKey, tokenEnv, userId } = params;
   const credentialVersion = params.credentialVersion ?? 0;
-  const isNewFamily = params.familyId === undefined;
   const familyId = params.familyId ?? randomUUID();
   const refreshToken = randomBytes(32).toString("base64url");
   const hash = hashToken(refreshToken);
   const now = new Date().toISOString();
 
   const record: RefreshRecord = { user_id: userId, family_id: familyId, issued_at: now, consumed: false, credential_version: credentialVersion };
-  await storeRefreshToken(redis, record, hash, tokenEnv.refreshTtlSeconds);
-  await touchSession(redis, familyId, userId, now, isNewFamily, tokenEnv.refreshTtlSeconds, credentialVersion);
+  await redis.eval(ISSUE_LUA, 4, refreshKey(hash), familyKey(familyId), sessionKey(familyId),
+    userFamKey(userId), JSON.stringify(record), tokenEnv.refreshTtlSeconds, hash);
 
   const access = await signAccessToken(userId, signingKey, tokenEnv, credentialVersion, familyId);
   return { accessToken: access.token, refreshToken, expiresIn: access.expiresIn };
@@ -264,28 +235,49 @@ export async function logoutByRefreshToken(redis: Redis, refreshToken: string): 
   await revokeFamily(redis, record.family_id);
 }
 
-// listSessions backs GET /sessions (../PLAN.md §7 "세션 관리 API — family
-// 목록") — one entry per active login ("device"). A family_id present in
-// the reverse index whose session key already expired (TTL raced ahead of
-// an unused login) is dropped and the stale index entry self-heals away.
+// Snapshot ownership, metadata and family expiry in the same Redis turn as
+// cleanup. Never revoke a foreign or newer login from a stale reverse index.
+const LIST_SESSIONS_LUA = `
+local now = redis.call('TIME')
+local nowMs = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+local requested = tonumber(ARGV[2])
+local rows = {}
+for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+  local key = 'auth:session:' .. id
+  local raw = redis.call('GET', key)
+  local session = raw and cjson.decode(raw)
+  if not session or session.user_id ~= ARGV[1] then
+    redis.call('SREM', KEYS[1], id)
+  else
+    local family = 'auth:rtfam:' .. id
+    local version = session.credential_version
+    if version == nil then version = 0 end
+    if type(version) ~= 'number' or version % 1 ~= 0 or version > 9007199254740991 or version < requested then
+      for _, member in ipairs(redis.call('SMEMBERS', family)) do
+        redis.call('DEL', 'auth:refresh:' .. member)
+      end
+      redis.call('DEL', family, key)
+      redis.call('SREM', KEYS[1], id)
+    elseif version == requested then
+      local ttl = redis.call('PTTL', family)
+      if ttl == -2 or ttl == 0 then
+        redis.call('SREM', KEYS[1], id)
+      else
+        table.insert(rows, {id, session.created_at, session.last_active_at, ttl > 0 and nowMs + ttl or -1})
+      end
+    end
+  end
+end
+return rows
+`;
+
 export async function listSessions(redis: Redis, userId: string, credentialVersion = 0, currentSessionId?: string): Promise<SessionSummary[]> {
-  const familyIds = await redis.smembers(userFamKey(userId));
-  const sessions: SessionSummary[] = [];
-  for (const familyId of familyIds) {
-    const raw = await redis.get(sessionKey(familyId));
-    if (!raw) {
-      await redis.srem(userFamKey(userId), familyId);
-      continue;
-    }
-    const session = JSON.parse(raw) as SessionRecord;
-    const sessionVersion = session.credential_version ?? 0;
-    if (!Number.isSafeInteger(sessionVersion) || sessionVersion < credentialVersion) {
-      await revokeFamily(redis, familyId);
-      continue;
-    }
-    if (sessionVersion > credentialVersion) continue;
-    sessions.push({ family_id: familyId, created_at: session.created_at, last_active_at: session.last_active_at, is_current: familyId === currentSessionId });
-  }
+  const rows = await redis.eval(LIST_SESSIONS_LUA, 1, userFamKey(userId), userId, credentialVersion) as
+    Array<[string, string, string, number]>;
+  const sessions = rows.map(([family_id, created_at, last_active_at, expiresAt]) => ({
+    family_id, created_at, last_active_at, is_current: family_id === currentSessionId,
+    ...(expiresAt > 0 && expiresAt <= 8.64e15 ? { refresh_expires_at: new Date(expiresAt).toISOString() } : {}),
+  }));
   return sessions.sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
 }
 

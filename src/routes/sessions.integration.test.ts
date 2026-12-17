@@ -8,8 +8,7 @@ import { buildApp } from "../router.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
 import { issueTokenPair, listSessions, refreshTokenOwner, revokeSessionForUser, rotateRefreshToken, signAccessToken, type TokenEnv } from "../tokens.js";
 
-// Sessions routes never touch the DB — pool.() is never called by anything
-// this test exercises, matching router.test.ts's stub pattern. Real logins
+// Stub the active account version query. Real logins
 // are simulated with issueTokenPair() directly rather than going through
 // /login, which would need a real users row (MySQL) this test has no
 // reason to stand up.
@@ -66,6 +65,39 @@ describe("session management (GET/DELETE /sessions)", () => {
     const body = response.json() as { sessions: Array<{ family_id: string; created_at: string; last_active_at: string }> };
     expect(body.sessions).toHaveLength(2);
     expect(body.sessions.every((s) => typeof s.family_id === "string" && s.family_id.length > 0)).toBe(true);
+  });
+
+  it("reads the family's sliding TTL, tolerates a missing TTL and prunes a vanished family", async () => {
+    const userId = "sliding";
+    const pair = await issueTokenPair({ redis, signingKey, tokenEnv, userId });
+    const { familyId } = (await refreshTokenOwner(redis, pair.refreshToken))!;
+    const family = `auth:rtfam:${familyId}`;
+    await redis.pexpire(family, 60_000);
+    const before = (await listSessions(redis, userId))[0]!;
+    expect(Math.abs(Date.parse(before.refresh_expires_at!) - Number(await redis.call("PEXPIRETIME", family)))).toBeLessThan(100);
+    const rotation = await rotateRefreshToken({ redis, signingKey, tokenEnv, refreshToken: pair.refreshToken });
+    expect(rotation.ok).toBe(true);
+    const after = (await listSessions(redis, userId))[0]!;
+    expect(after.created_at).toBe(before.created_at);
+    expect(Date.parse(after.refresh_expires_at!)).toBeGreaterThan(Date.parse(before.refresh_expires_at!));
+    expect(Math.abs(Date.parse(after.refresh_expires_at!) - Number(await redis.call("PEXPIRETIME", family)))).toBeLessThan(100);
+    await redis.persist(family);
+    expect((await listSessions(redis, userId))[0]).not.toHaveProperty("refresh_expires_at");
+    await redis.del(family);
+    expect(await listSessions(redis, userId)).toEqual([]);
+    expect(await redis.scard(`auth:userfam:${userId}`)).toBe(0);
+  });
+
+  it("never lists or revokes a foreign family through a stale user index", async () => {
+    const pair = await issueTokenPair({ redis, signingKey, tokenEnv, userId: "owner" });
+    const { familyId } = (await refreshTokenOwner(redis, pair.refreshToken))!;
+    for (const version of [0, 1]) {
+      await redis.sadd("auth:userfam:other", familyId);
+      expect(await listSessions(redis, "other", version)).toEqual([]);
+      expect(await redis.scard("auth:userfam:other")).toBe(0);
+    }
+    expect(await listSessions(redis, "owner")).toHaveLength(1);
+    expect((await rotateRefreshToken({ redis, signingKey, tokenEnv, refreshToken: pair.refreshToken })).ok).toBe(true);
   });
 
   it("a refresh rotation does not create a second session for the same login", async () => {

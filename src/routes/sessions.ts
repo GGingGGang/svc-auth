@@ -3,7 +3,7 @@ import type { Redis } from "ioredis";
 import type { Pool } from "mysql2/promise";
 
 import { activeCredentialVersion } from "../accountStatus.js";
-import { verifyOwnAccessTokenClaims } from "../accessAuth.js";
+import { type OwnAccessClaims, verifyOwnAccessTokenClaims } from "../accessAuth.js";
 import type { SigningKey } from "../keys.js";
 import { listSessions, loadTokenEnv, revokeOtherSessions, revokeSessionForUser, type TokenEnv } from "../tokens.js";
 import { errorResponseSchema } from "./schemas.js";
@@ -22,6 +22,7 @@ const sessionSchema = {
     family_id: { type: "string" },
     created_at: { type: "string" },
     last_active_at: { type: "string" },
+    refresh_expires_at: { type: "string", format: "date-time", description: "Sliding refresh family expiry in UTC, when known" },
     is_current: { type: "boolean" },
   },
   required: ["family_id", "created_at", "last_active_at", "is_current"],
@@ -33,7 +34,7 @@ export async function sessionsRoutes(app: FastifyInstance, opts: SessionsRouteOp
 
   // Shared bearer-token check for both routes below. Replies 401 itself (so
   // callers can just early-return) and returns the authenticated user id.
-  async function authenticate(req: FastifyRequest, reply: FastifyReply): Promise<{ userId: string; credentialVersion: number } | undefined> {
+  async function authenticate(req: FastifyRequest, reply: FastifyReply): Promise<OwnAccessClaims | undefined> {
     const header = req.headers.authorization;
     const token = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
     const claims = token ? await verifyOwnAccessTokenClaims(token, signingKey, secondaryKey, tokenEnv) : null;
@@ -42,7 +43,7 @@ export async function sessionsRoutes(app: FastifyInstance, opts: SessionsRouteOp
       await reply.code(401).send({ error: "unauthorized" });
       return undefined;
     }
-    return { userId: claims.userId, credentialVersion: claims.credentialVersion };
+    return claims;
   }
 
   app.get(
@@ -66,9 +67,7 @@ export async function sessionsRoutes(app: FastifyInstance, opts: SessionsRouteOp
     async (req, reply) => {
       const identity = await authenticate(req, reply);
       if (!identity) return;
-      const token = req.headers.authorization!.slice("Bearer ".length);
-      const claims = await verifyOwnAccessTokenClaims(token, signingKey, secondaryKey, tokenEnv);
-      const sessions = await listSessions(redis, identity.userId, identity.credentialVersion, claims?.sessionId);
+      const sessions = await listSessions(redis, identity.userId, identity.credentialVersion, identity.sessionId);
       return reply.code(200).send({ sessions });
     },
   );
@@ -80,10 +79,8 @@ export async function sessionsRoutes(app: FastifyInstance, opts: SessionsRouteOp
   }, async (req, reply) => {
     const identity = await authenticate(req, reply);
     if (!identity) return;
-    const token = req.headers.authorization!.slice("Bearer ".length);
-    const claims = await verifyOwnAccessTokenClaims(token, signingKey, secondaryKey, tokenEnv);
-    if (!claims?.sessionId) return reply.code(409).send({ error: "session_identity_missing" });
-    await revokeOtherSessions(redis, identity.userId, claims?.sessionId, identity.credentialVersion);
+    if (!identity.sessionId) return reply.code(409).send({ error: "session_identity_missing" });
+    await revokeOtherSessions(redis, identity.userId, identity.sessionId, identity.credentialVersion);
     return reply.code(204).send();
   });
 
