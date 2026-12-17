@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Pool, RowDataPacket } from "mysql2/promise";
 
@@ -33,10 +35,12 @@ const fields = {
     description: "ISO weekdays (Monday 1 through Sunday 7). Omit on PUT to keep the saved selection.",
   },
 };
+const versionPattern = /^[0-9a-f]{64}$/;
+const versionField = { type: "string", pattern: versionPattern.source, minLength: 64, maxLength: 64 };
 const response = {
   200: {
-    type: "object", required: [...Object.keys(fields), "timezone"],
-    properties: { ...fields, timezone: { type: "string" } },
+    type: "object", required: [...Object.keys(fields), "timezone", "version"],
+    properties: { ...fields, timezone: { type: "string" }, version: versionField },
   },
   401: errorResponseSchema,
 };
@@ -69,12 +73,31 @@ function readPlanning(stored: unknown) {
   };
 }
 
+// Explicit order makes the digest independent of MySQL's JSON property order.
+function planningVersion(owner: string, timezone: string, plan: Required<Planning>): string {
+  const state = [owner, timezone, plan.start_time, plan.end_time, plan.duration_minutes, plan.weekdays, plan.buffer_minutes];
+  return createHash("sha256").update(JSON.stringify(state)).digest("hex");
+}
+
+function snapshot(owner: string, timezone: string, plan: Required<Planning>) {
+  return { ...plan, timezone, version: planningVersion(owner, timezone, plan) };
+}
+
+type PlanningUpdate = (Planning | { reset: true }) & { if_version?: string };
+
+function isUpdate(body: unknown): body is PlanningUpdate {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const { if_version, ...data } = body as Record<string, unknown>;
+  if (if_version !== undefined && (typeof if_version !== "string" || !versionPattern.test(if_version))) return false;
+  return data.reset === true ? Object.keys(data).length === 1 : isPlanning(data);
+}
+
 const activeAccount = `FROM users WHERE id = UUID_TO_BIN(?) AND credential_version = ?
   AND status = 'active' AND email_verified_at IS NOT NULL`;
 
 // Hold the account lock through the update so password changes, suspension,
 // deletion and profile timezone changes cannot race the authorization check.
-async function savePlanning(pool: Pool, claims: OwnAccessClaims, value: Planning | null) {
+async function savePlanning(pool: Pool, claims: OwnAccessClaims, update: PlanningUpdate) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -85,9 +108,16 @@ async function savePlanning(pool: Pool, claims: OwnAccessClaims, value: Planning
       await conn.rollback();
       return null;
     }
+    const { timezone } = rows[0];
+    const previous = readPlanning(rows[0].planning);
+    const { if_version, ...value } = update;
+    if (if_version !== undefined && if_version !== planningVersion(claims.userId, timezone, previous)) {
+      await conn.rollback();
+      return "planning_changed";
+    }
     // Merge only the optional fields omitted by older clients from the locked row.
-    const previous = value === null ? defaults : readPlanning(rows[0].planning);
-    const planning = value === null ? defaults : {
+    const reset = "reset" in value;
+    const planning = reset ? defaults : {
       ...value,
       weekdays: value.weekdays?.toSorted((a, b) => a - b) ?? previous.weekdays,
       buffer_minutes: value.buffer_minutes ?? previous.buffer_minutes,
@@ -99,9 +129,9 @@ async function savePlanning(pool: Pool, claims: OwnAccessClaims, value: Planning
       buffer_minutes: planning.buffer_minutes === 0 ? undefined : planning.buffer_minutes,
     };
     await conn.execute("UPDATE users SET planning = ? WHERE id = UUID_TO_BIN(?)",
-      [value === null ? null : JSON.stringify(stored), claims.userId]);
+      [reset ? null : JSON.stringify(stored), claims.userId]);
     await conn.commit();
-    return { ...planning, timezone: rows[0].timezone };
+    return snapshot(claims.userId, timezone, planning);
   } catch (err) {
     await conn.rollback();
     throw err;
@@ -123,33 +153,32 @@ export function registerPlanningRoutes(
     );
     const row = rows[0];
     if (!row) return reply.code(401).send({ error: "unauthorized" });
-    return { ...readPlanning(row.planning), timezone: row.timezone };
+    return snapshot(claims.userId, row.timezone, readPlanning(row.planning));
   });
 
-  app.put<{ Body: Planning | { reset: true } }>("/account/planning", {
+  app.put<{ Body: PlanningUpdate }>("/account/planning", {
     schema: {
       tags: ["auth"], summary: "Replace personal planning hours or reset them to the defaults",
       body: {
         type: "object", additionalProperties: false,
-        properties: { ...fields, reset: { type: "boolean", enum: [true] } },
+        properties: { ...fields, if_version: versionField, reset: { type: "boolean", enum: [true] } },
         oneOf: [
           { required: Object.keys(hours), not: { required: ["reset"] } },
-          { required: ["reset"], maxProperties: 1 },
+          { required: ["reset"], maxProperties: 2, anyOf: [{ maxProperties: 1 }, { required: ["if_version"] }] },
         ],
       },
-      response: { ...response, 400: errorResponseSchema },
+      response: { ...response, 400: errorResponseSchema, 412: errorResponseSchema },
     },
     preValidation: async (req, reply) => {
       // Check raw input before Fastify coerces types or strips extra keys.
-      const body = req.body;
-      if (body && typeof body === "object" && "reset" in body && body.reset === true && Object.keys(body).length === 1) return;
-      if (!isPlanning(body)) return reply.code(400).send({ error: "invalid_request" });
+      if (!isUpdate(req.body)) return reply.code(400).send({ error: "invalid_request" });
     },
   }, async (req, reply) => {
     const claims = await verifyBearer(req);
     if (!claims) return reply.code(401).send({ error: "unauthorized" });
-    const result = await savePlanning(pool, claims, "reset" in req.body ? null : req.body);
+    const result = await savePlanning(pool, claims, req.body);
     if (!result) return reply.code(401).send({ error: "unauthorized" });
+    if (result === "planning_changed") return reply.code(412).send({ error: "planning_changed" });
     return result;
   });
 }

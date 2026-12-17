@@ -49,20 +49,23 @@ it("upgrades existing accounts and isolates planning across devices, concurrent 
     const get = (headers = second) => app.inject({ method: "GET", url, headers });
     const put = (payload: object, headers = first) => app.inject({ method: "PUT", url, headers, payload });
     const weekdays = [1, 2, 3, 4, 5, 6, 7];
-    const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays, buffer_minutes: 0, timezone: "Asia/Seoul" };
+    const version = expect.stringMatching(/^[0-9a-f]{64}$/);
+    const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays, buffer_minutes: 0, timezone: "Asia/Seoul", version };
     const morning = { start_time: "07:00", end_time: "10:00", duration_minutes: 30 };
     const evening = { start_time: "19:30", end_time: "21:00", duration_minutes: 45 };
     expect((await get()).json()).toEqual(defaults);
     await pool.execute("UPDATE users SET planning = ? WHERE id = UUID_TO_BIN(?)", [JSON.stringify(morning), alice]);
     expect((await get()).json()).toEqual({ ...defaults, ...morning });
     expect((await put({ ...morning, weekdays: [7, 6] })).json()).toEqual({ ...defaults, ...morning, weekdays: [6, 7] });
-    expect((await put({ ...evening, buffer_minutes: 120 }, second)).json()).toEqual({
-      ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "Asia/Seoul",
+    const beforeZoneChange = (await put({ ...evening, buffer_minutes: 120 }, second)).json();
+    expect(beforeZoneChange).toEqual({
+      ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "Asia/Seoul", version,
     });
     expect((await get(other)).json()).toEqual(defaults);
     const profile = await app.inject({ method: "PATCH", url: "/account", headers: second, payload: { timezone: "UTC" } });
     expect(profile.statusCode).toBe(200);
-    expect((await get()).json()).toEqual({ ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "UTC" });
+    expect((await put({ ...morning, if_version: beforeZoneChange.version })).statusCode).toBe(412);
+    expect((await get()).json()).toEqual({ ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "UTC", version });
     expect((await put({ ...evening, buffer_minutes: 0 })).statusCode).toBe(200);
     const [cleared] = await pool.execute<RowDataPacket[]>("SELECT planning FROM users WHERE id = UUID_TO_BIN(?)", [alice]);
     expect(cleared[0].planning).toEqual({ ...evening, weekdays: [6, 7] });
@@ -79,6 +82,18 @@ it("upgrades existing accounts and isolates planning across devices, concurrent 
     expect(saved.buffer_minutes).toBe(15);
     expect(writes.map(result => result.json())).toContainEqual(saved);
 
+    const attempts = await Promise.all([
+      put({ ...morning, duration_minutes: 20, if_version: saved.version }),
+      put({ ...evening, duration_minutes: 35, if_version: saved.version }, second),
+    ]);
+    expect(attempts.map(r => r.statusCode).sort()).toEqual([200, 412]);
+    expect(attempts.find(r => r.statusCode === 412)!.json()).toEqual({ error: "planning_changed" });
+    const winner = attempts.find(r => r.statusCode === 200)!.json();
+    expect(winner).toMatchObject({ weekdays: selected, buffer_minutes: 15, version });
+    expect(winner.version).not.toBe(saved.version);
+    expect((await put({ reset: true, if_version: saved.version })).statusCode).toBe(412);
+    expect((await get()).json()).toEqual(winner);
+
     const lock = await pool.getConnection();
     try {
       await lock.beginTransaction();
@@ -91,7 +106,9 @@ it("upgrades existing accounts and isolates planning across devices, concurrent 
     }
     expect((await get()).statusCode).toBe(401);
     const [rows] = await pool.execute<RowDataPacket[]>("SELECT planning, timezone FROM users WHERE id = UUID_TO_BIN(?)", [alice]);
-    expect({ ...rows[0].planning, timezone: rows[0].timezone }).toEqual(saved);
+    const { version: currentVersion, ...persisted } = winner;
+    expect({ ...rows[0].planning, timezone: rows[0].timezone }).toEqual(persisted);
+    expect((await put({ reset: true, if_version: currentVersion })).statusCode).toBe(401);
     await pool.execute("UPDATE users SET status = 'deleting' WHERE id = UUID_TO_BIN(?)", [bob]);
     expect((await put(morning, other)).statusCode).toBe(401);
     expect((await get(other)).statusCode).toBe(401);
