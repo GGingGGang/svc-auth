@@ -9,7 +9,7 @@ const connect = vi.mocked(createMigrationConnection);
 
 beforeEach(() => vi.resetAllMocks());
 
-it("applies the pending account lifecycle and operator audit migrations", async () => {
+it("applies the pending account lifecycle, operator audit and planning migrations", async () => {
   const statements: string[] = [];
   const conn = {
     query: vi.fn(async (sql: string) => {
@@ -26,12 +26,16 @@ it("applies the pending account lifecycle and operator audit migrations", async 
 
   expect(statements.some((sql) => sql.includes("CREATE TABLE account_action_tokens"))).toBe(true);
   expect(statements.some((sql) => sql.includes("CREATE TABLE account_operator_audit"))).toBe(true);
+  expect(statements.some((sql) => sql.includes("ADD COLUMN planning JSON NULL"))).toBe(true);
   expect(conn.query).toHaveBeenCalledWith("INSERT INTO schema_migrations (version, dirty) VALUES (?, TRUE)", [4]);
   expect(conn.query).toHaveBeenCalledWith("INSERT INTO schema_migrations (version, dirty) VALUES (?, TRUE)", [5]);
   expect(conn.query).toHaveBeenCalledWith("DELETE FROM schema_migrations WHERE version = ?", [3]);
   expect(conn.query).toHaveBeenCalledWith("UPDATE schema_migrations SET dirty = FALSE WHERE version = ?", [4]);
   expect(conn.query).toHaveBeenCalledWith("DELETE FROM schema_migrations WHERE version = ?", [4]);
   expect(conn.query).toHaveBeenCalledWith("UPDATE schema_migrations SET dirty = FALSE WHERE version = ?", [5]);
+  expect(conn.query).toHaveBeenCalledWith("INSERT INTO schema_migrations (version, dirty) VALUES (?, TRUE)", [6]);
+  expect(conn.query).toHaveBeenCalledWith("DELETE FROM schema_migrations WHERE version = ?", [5]);
+  expect(conn.query).toHaveBeenCalledWith("UPDATE schema_migrations SET dirty = FALSE WHERE version = ?", [6]);
   expect(conn.end).toHaveBeenCalledOnce();
 });
 

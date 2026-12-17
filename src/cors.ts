@@ -10,7 +10,7 @@ export function registerCors(app: FastifyInstance, value = process.env.CORS_ALLO
     if (!origin || !origins.has(origin)) return;
 
     reply.header("Access-Control-Allow-Origin", origin);
-    reply.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+    reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
     reply.header("Access-Control-Expose-Headers", "X-Request-ID, X-Error-ID, Retry-After");
     reply.header("Vary", "Origin");

@@ -28,6 +28,8 @@ k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) �
 | DELETE | `/sessions/{familyId}` | `Authorization: Bearer <access-token>` 필수 → 해당 세션 강제 로그아웃(refresh family 폐기). 소유자 아닌 family_id 는 404 |
 | GET | `/account` | `Authorization: Bearer <access-token>` 필수 → 본인 이메일·표시 이름·시간대 조회 |
 | PATCH | `/account` | 본인 `display_name` 및/또는 `timezone` 수정. 잘못된 값은 400 |
+| GET | `/account/planning` | Bearer 인증 후 본인의 기본 계획 시간과 현재 계정 시간대 조회 |
+| PUT | `/account/planning` | Bearer 인증 후 기본 계획 시간 전체 교체 또는 `{"reset":true}`로 초기화. 성공 시 조회와 같은 형식으로 200 반환 |
 | POST | `/password/change` | `{current_password, new_password}` 재인증 후 변경, 기존 access/refresh 인증 폐기 |
 | GET | `/introspect` | JWT 서명·계정 상태·`credential_version` 확인. 자격 증명 변경 전 토큰은 401 |
 
@@ -95,6 +97,18 @@ OTEL_EXPORTER_OTLP_PROTOCOL=grpc       # OTLPTraceExporter(grpc) 고정
 
 비밀번호 변경은 현재 비밀번호를 다시 확인하고 새 비밀번호 12~128 Unicode code points 를 요구한다. MySQL row lock transaction 에서 hash 와 `credential_version` 을 함께 변경한다. 버전은 JWT 의 additive claim 으로 들어가며 기존 JWT/Redis record 에 claim 이 없으면 0 으로 읽는다. `/introspect`, 세션 API, refresh 는 현재 사용자 버전과 맞지 않는 토큰을 거절하므로 Redis family 전체 폐기가 실패해도 이전 자격 증명으로 새 접근·갱신을 얻을 수 없다. 정리 실패는 민감정보 없이 `session_cleanup_failed` 로 기록하고, 다음 세션 목록 조회가 오래된 Redis metadata 를 지운다.
 
+## 기본 계획 시간
+
+`GET /account/planning`과 `PUT /account/planning`은 본인의 기본 계획 시간을 반환한다. 설정 전이나 초기화 후의 예시는 다음과 같다.
+
+```json
+{"start_time":"09:00","end_time":"18:00","duration_minutes":60,"timezone":"Asia/Seoul"}
+```
+
+PUT에는 `start_time`, `end_time`, `duration_minutes` 세 필드만 보내거나 `{"reset":true}`만 보낸다. 시간은 같은 날의 24시간제 `HH:MM`이며 00:00부터 23:59까지다. 시작은 종료보다 빨라야 하며 길이는 구간 이내에서 1~720분의 정수로 지정한다. 문자열로 보낸 숫자나 추가 필드는 400이다. 인증 실패·미인증 이메일·비활성 계정·이전 인증 버전은 401이다.
+
+시간대는 계정의 현재 값을 사용한다. 예를 들어 계정 시간대를 바꾸면 09:00 시작은 새 시간대의 09:00을 뜻한다. 기기별로 동시에 저장하면 마지막으로 커밋한 세 값이 함께 적용된다. 초기화해도 계정 시간대는 바뀌지 않는다.
+
 ## Key Rotation
 
 `kid` 는 항상 키 자체에서(RFC 7638 JWK thumbprint) 계산되므로 (`src/keys.ts`), 회전은 PEM 을 바꿔치기하는 것만으로 새 `kid` 가 자동으로 따라온다. `POST /login`·`/refresh` 는 항상 `JWT_PRIVATE_KEY_PEM`(활성 서명 키)으로만 서명하고, `GET /.well-known/jwks.json` 은 이 키의 공개키에 더해 `JWT_SECONDARY_KEY_PEM`(설정된 경우)의 공개키도 함께 노출한다 — 이 두 번째 슬롯은 **절대 서명에 쓰이지 않고 JWKS 공개용으로만** 존재한다 (`src/routes/jwks.ts`).
@@ -135,6 +149,8 @@ OTEL_EXPORTER_OTLP_PROTOCOL=grpc       # OTLPTraceExporter(grpc) 고정
 On startup, the service applies pending `db/migrations/*.up.sql` files using the
 existing `schema_migrations` table before opening its HTTP port. A failed or
 dirty migration stops startup. The runtime image includes these SQL files.
+
+`0006_account_planning`은 `users.planning JSON NULL`을 추가한다. 기존 계정의 데이터는 그대로 두고, 설정이 없는 신규·기존 계정에는 기본값을 반환한다. 탈퇴 처리로 사용자 행을 삭제할 때 설정도 함께 사라진다. down 마이그레이션은 저장된 설정을 삭제한다.
 
 ```bash
 # golang-migrate CLI (db/migrations/0001_init.{up,down}.sql)

@@ -1,0 +1,94 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+import { MySqlContainer } from "@testcontainers/mysql";
+import Fastify from "fastify";
+import { createPool, type RowDataPacket } from "mysql2/promise";
+import { expect, it } from "vitest";
+
+import { generateTestSigningKey } from "../test-support/signing-key.js";
+import { signAccessToken } from "../tokens.js";
+import { accountRoutes } from "./account.js";
+
+it("upgrades existing accounts and isolates planning across devices, concurrent writes and account changes", async () => {
+  const mysql = await new MySqlContainer("mysql:8").withDatabase("auth").start();
+  const pool = createPool({
+    host: mysql.getHost(), port: mysql.getMappedPort(3306),
+    user: mysql.getUsername(), password: mysql.getUserPassword(), database: mysql.getDatabase(),
+    multipleStatements: true,
+  });
+  const app = Fastify();
+  try {
+    const migrate = async (name: string) => {
+      const sql = await readFile(new URL(`../../db/migrations/${name}.up.sql`, import.meta.url), "utf8");
+      await pool.query(sql);
+    };
+    for (const name of ["0001_init", "0002_login_lockout", "0003_credential_version", "0004_account_lifecycle", "0005_operator_account_audit"]) {
+      await migrate(name);
+    }
+    const createUser = async (id: string, emailId = id) => pool.execute(
+      "INSERT INTO users (id,email,display_name,timezone,email_verified_at) VALUES (UUID_TO_BIN(?), ?, 'Name', 'Asia/Seoul', NOW())",
+      [id, `${emailId}@example.test`],
+    );
+    const alice = randomUUID();
+    const bob = randomUUID();
+    await createUser(alice);
+    await migrate("0006_account_planning");
+    await createUser(bob);
+
+    const signingKey = await generateTestSigningKey();
+    const tokenEnv = { issuer: "auth.integration", accessTtlSeconds: 3600, refreshTtlSeconds: 3600 };
+    app.register(accountRoutes, { pool, signingKey, tokenEnv });
+    const login = async (id: string) => ({
+      authorization: `Bearer ${(await signAccessToken(id, signingKey, tokenEnv, 0, randomUUID())).token}`,
+    });
+    const first = await login(alice);
+    const second = await login(alice);
+    const other = await login(bob);
+    const url = "/account/planning";
+    const get = (headers = second) => app.inject({ method: "GET", url, headers });
+    const put = (payload: object, headers = first) => app.inject({ method: "PUT", url, headers, payload });
+    const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, timezone: "Asia/Seoul" };
+    const morning = { start_time: "07:00", end_time: "10:00", duration_minutes: 30 };
+    const evening = { start_time: "19:30", end_time: "21:00", duration_minutes: 45 };
+    expect((await get()).json()).toEqual(defaults);
+    expect((await put(morning)).statusCode).toBe(200);
+    expect((await get()).json()).toEqual({ ...morning, timezone: "Asia/Seoul" });
+    expect((await get(other)).json()).toEqual(defaults);
+    const profile = await app.inject({ method: "PATCH", url: "/account", headers: second, payload: { timezone: "UTC" } });
+    expect(profile.statusCode).toBe(200);
+    expect((await get()).json()).toEqual({ ...morning, timezone: "UTC" });
+    expect((await put({ reset: true })).json()).toEqual({ ...defaults, timezone: "UTC" });
+    expect((await get()).json()).toEqual({ ...defaults, timezone: "UTC" });
+    const writes = await Promise.all([put(morning), put(evening, second)]);
+    expect(writes.map(result => result.json())).toEqual([{ ...morning, timezone: "UTC" }, { ...evening, timezone: "UTC" }]);
+    const saved = (await get()).json();
+    expect(writes.map(result => result.json())).toContainEqual(saved);
+
+    const lock = await pool.getConnection();
+    try {
+      await lock.beginTransaction();
+      await lock.execute("UPDATE users SET credential_version = 1 WHERE id = UUID_TO_BIN(?)", [alice]);
+      const competing = put({ reset: true }).then(result => result.statusCode);
+      await lock.commit();
+      expect(await competing).toBe(401);
+    } finally {
+      lock.release();
+    }
+    expect((await get()).statusCode).toBe(401);
+    const [rows] = await pool.execute<RowDataPacket[]>("SELECT planning, timezone FROM users WHERE id = UUID_TO_BIN(?)", [alice]);
+    expect({ ...rows[0].planning, timezone: rows[0].timezone }).toEqual(saved);
+    await pool.execute("UPDATE users SET status = 'deleting' WHERE id = UUID_TO_BIN(?)", [bob]);
+    expect((await put(morning, other)).statusCode).toBe(401);
+    expect((await get(other)).statusCode).toBe(401);
+    await pool.execute("DELETE FROM users WHERE id = UUID_TO_BIN(?)", [alice]);
+    const replacement = randomUUID();
+    await createUser(replacement, alice);
+    expect((await get()).statusCode).toBe(401);
+    expect((await get(await login(replacement))).json()).toEqual(defaults);
+  } finally {
+    await app.close();
+    await pool.end();
+    await mysql.stop();
+  }
+}, 180_000);

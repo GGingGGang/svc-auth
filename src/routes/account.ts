@@ -6,6 +6,7 @@ import { verifyOwnAccessTokenClaims } from "../accessAuth.js";
 import type { SigningKey } from "../keys.js";
 import { loadTokenEnv, type TokenEnv } from "../tokens.js";
 import { errorResponseSchema } from "./schemas.js";
+import { registerPlanningRoutes } from "./planning.js";
 
 export interface AccountRouteOptions {
   pool: Pool;
@@ -34,10 +35,16 @@ export async function accountRoutes(app: FastifyInstance, opts: AccountRouteOpti
   const { pool, signingKey, secondaryKey } = opts;
   const tokenEnv = opts.tokenEnv ?? loadTokenEnv();
 
-  async function authenticate(req: { headers: { authorization?: string } }) {
+  async function verifyBearer(req: { headers: { authorization?: string } }) {
     const header = req.headers.authorization;
     const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
-    const claims = token ? await verifyOwnAccessTokenClaims(token, signingKey, secondaryKey, tokenEnv) : null;
+    return token ? verifyOwnAccessTokenClaims(token, signingKey, secondaryKey, tokenEnv) : null;
+  }
+
+  registerPlanningRoutes(app, pool, verifyBearer);
+
+  async function authenticate(req: { headers: { authorization?: string } }) {
+    const claims = await verifyBearer(req);
     if (!claims) return null;
     const version = await activeCredentialVersion(pool, claims.userId);
     return version === claims.credentialVersion ? claims.userId : null;

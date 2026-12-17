@@ -196,6 +196,7 @@ describe("OpenAPI spec", () => {
       "/account/deletion",
       "/account/deletion/unverified",
       "/account/email-change",
+      "/account/planning",
       "/email/verification/confirm",
       "/email/verification/request",
       "/healthz",
@@ -213,6 +214,7 @@ describe("OpenAPI spec", () => {
       "/sessions/revoke-others",
       "/sessions/{familyId}",
     ]);
+    expect(Object.keys(spec.paths["/account/planning"]).sort()).toEqual(["get", "put"]);
 
     await app.close();
   });
