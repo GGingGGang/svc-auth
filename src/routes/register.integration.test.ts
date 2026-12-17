@@ -3,10 +3,11 @@ import { fileURLToPath } from "node:url";
 
 import { MySqlContainer, type StartedMySqlContainer } from "@testcontainers/mysql";
 import type { Redis } from "ioredis";
-import { createConnection, createPool, type Pool } from "mysql2/promise";
+import type { Pool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildApp } from "../router.js";
+import { migratedTestPool } from "../test-support/mysql.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
 
 // this file only exercises /register, which never touches redis — a stub is enough.
@@ -27,28 +28,7 @@ describe("POST /register", () => {
   beforeAll(async () => {
     container = await new MySqlContainer("mysql:8").withDatabase("auth").start();
 
-    // apply the same DDL golang-migrate would run — a plain connection with
-    // multipleStatements lets the whole migration file execute in one call.
-    const setupConn = await createConnection({
-      host: container.getHost(),
-      port: container.getMappedPort(3306),
-      user: container.getUsername(),
-      password: container.getUserPassword(),
-      database: container.getDatabase(),
-      multipleStatements: true,
-    });
-    await setupConn.query(migrationSql);
-    await setupConn.end();
-
-    pool = createPool({
-      host: container.getHost(),
-      port: container.getMappedPort(3306),
-      user: container.getUsername(),
-      password: container.getUserPassword(),
-      database: container.getDatabase(),
-      waitForConnections: true,
-      connectionLimit: 5,
-    });
+    pool = await migratedTestPool(container, migrationSql);
 
     const signingKey = await generateTestSigningKey();
     app = buildApp({ pool, redis: stubRedis, signingKey, registrationMode: "demo" });
@@ -56,9 +36,9 @@ describe("POST /register", () => {
   }, 120_000);
 
   afterAll(async () => {
-    await app.close();
-    await pool.end();
-    await container.stop();
+    await app?.close();
+    await pool?.end();
+    await container?.stop();
   });
 
   it("creates a user and returns 201 with argon2id hash stored", async () => {

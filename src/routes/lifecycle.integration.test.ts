@@ -5,13 +5,14 @@ import { MySqlContainer, type StartedMySqlContainer } from "@testcontainers/mysq
 import { RedisContainer, type StartedRedisContainer } from "@testcontainers/redis";
 import argon2 from "argon2";
 import { Redis } from "ioredis";
-import { createConnection, createPool, type Pool, type RowDataPacket } from "mysql2/promise";
+import type { Pool, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { acceptResult } from "../deletionWorker.js";
 import { decryptMailPayload } from "../mailer.js";
 import type { SigningKey } from "../keys.js";
 import { buildApp } from "../router.js";
+import { migratedTestPool } from "../test-support/mysql.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
 import type { TokenEnv } from "../tokens.js";
 
@@ -44,18 +45,8 @@ describe("account lifecycle MySQL integration", () => {
       new MySqlContainer("mysql:8").withDatabase("auth").start(),
       new RedisContainer("redis:7").start(),
     ]);
-    const setup = await createConnection({
-      host: mysqlContainer.getHost(), port: mysqlContainer.getMappedPort(3306),
-      user: mysqlContainer.getUsername(), password: mysqlContainer.getUserPassword(),
-      database: mysqlContainer.getDatabase(), multipleStatements: true,
-    });
-    await setup.query(migrationSql);
-    await setup.end();
-    pool = createPool({
-      host: mysqlContainer.getHost(), port: mysqlContainer.getMappedPort(3306),
-      user: mysqlContainer.getUsername(), password: mysqlContainer.getUserPassword(),
-      database: mysqlContainer.getDatabase(), waitForConnections: true, connectionLimit: 8,
-    });
+    pool = await migratedTestPool(mysqlContainer, migrationSql, 8);
+
     redis = new Redis({ host: redisContainer.getHost(), port: redisContainer.getPort(), db: 0 });
     signingKey = await generateTestSigningKey();
     // The SMTP URL is deliberately unreachable; this suite reads encrypted

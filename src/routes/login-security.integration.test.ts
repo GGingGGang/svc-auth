@@ -4,12 +4,13 @@ import { fileURLToPath } from "node:url";
 import { MySqlContainer, type StartedMySqlContainer } from "@testcontainers/mysql";
 import { RedisContainer, type StartedRedisContainer } from "@testcontainers/redis";
 import { Redis } from "ioredis";
-import { createConnection, createPool, type Pool, type RowDataPacket } from "mysql2/promise";
+import type { Pool, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { LoginSecurityEnv } from "../loginSecurity.js";
 import type { SigningKey } from "../keys.js";
 import { buildApp } from "../router.js";
+import { migratedTestPool } from "../test-support/mysql.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
 import type { TokenEnv } from "../tokens.js";
 
@@ -48,26 +49,7 @@ describe("login rate limiting + account lockout", () => {
       new RedisContainer("redis:7").start(),
     ]);
 
-    const setupConn = await createConnection({
-      host: mysqlContainer.getHost(),
-      port: mysqlContainer.getMappedPort(3306),
-      user: mysqlContainer.getUsername(),
-      password: mysqlContainer.getUserPassword(),
-      database: mysqlContainer.getDatabase(),
-      multipleStatements: true,
-    });
-    await setupConn.query(migrationSql);
-    await setupConn.end();
-
-    pool = createPool({
-      host: mysqlContainer.getHost(),
-      port: mysqlContainer.getMappedPort(3306),
-      user: mysqlContainer.getUsername(),
-      password: mysqlContainer.getUserPassword(),
-      database: mysqlContainer.getDatabase(),
-      waitForConnections: true,
-      connectionLimit: 5,
-    });
+    pool = await migratedTestPool(mysqlContainer, migrationSql);
 
     redis = new Redis({ host: redisContainer.getHost(), port: redisContainer.getPort(), db: 0 });
     signingKey = await generateTestSigningKey();
@@ -77,11 +59,11 @@ describe("login rate limiting + account lockout", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await app.close();
-    await pool.end();
-    redis.disconnect();
-    await mysqlContainer.stop();
-    await redisContainer.stop();
+    await app?.close();
+    await pool?.end();
+    redis?.disconnect();
+    await mysqlContainer?.stop();
+    await redisContainer?.stop();
   });
 
   beforeEach(async () => {

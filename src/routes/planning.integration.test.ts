@@ -3,25 +3,24 @@ import { readFile } from "node:fs/promises";
 
 import { MySqlContainer } from "@testcontainers/mysql";
 import Fastify from "fastify";
-import { createPool, type RowDataPacket } from "mysql2/promise";
+import type { RowDataPacket } from "mysql2/promise";
 import { expect, it } from "vitest";
 
+import { createDbPool } from "../db.js";
+import { applyTestSql, mysqlTestConfig } from "../test-support/mysql.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
 import { signAccessToken } from "../tokens.js";
 import { accountRoutes } from "./account.js";
 
 it("upgrades existing accounts and isolates planning across devices, concurrent writes and account changes", async () => {
   const mysql = await new MySqlContainer("mysql:8").withDatabase("auth").start();
-  const pool = createPool({
-    host: mysql.getHost(), port: mysql.getMappedPort(3306),
-    user: mysql.getUsername(), password: mysql.getUserPassword(), database: mysql.getDatabase(),
-    multipleStatements: true,
-  });
+  const config = await mysqlTestConfig(mysql);
+  const pool = createDbPool(config);
   const app = Fastify();
   try {
     const migrate = async (name: string) => {
       const sql = await readFile(new URL(`../../db/migrations/${name}.up.sql`, import.meta.url), "utf8");
-      await pool.query(sql);
+      await applyTestSql(config, sql);
     };
     for (const name of ["0001_init", "0002_login_lockout", "0003_credential_version", "0004_account_lifecycle", "0005_operator_account_audit"]) {
       await migrate(name);

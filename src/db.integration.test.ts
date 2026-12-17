@@ -2,17 +2,15 @@ import { MySqlContainer } from "@testcontainers/mysql";
 import type { RowDataPacket } from "mysql2/promise";
 import { expect, it } from "vitest";
 
-import { createDbPool, createMigrationConnection, loadDbConfig } from "./db.js";
+import { createDbPool, createMigrationConnection } from "./db.js";
+import { mysqlTestConfig } from "./test-support/mysql.js";
 
 it("keeps migrations, pooled operations and new connections in UTC on a +09:00 MySQL server", async () => {
   const mysql = await new MySqlContainer("mysql:8")
     .withDatabase("auth")
     .withCommand(["--default-time-zone=+09:00"])
     .start();
-  const config = loadDbConfig({
-    DB_HOST: mysql.getHost(), DB_PORT: String(mysql.getPort()), DB_NAME: mysql.getDatabase(),
-    DB_USER: mysql.getUsername(), DB_PASSWORD: mysql.getUserPassword(), DB_SSL: "false", DB_POOL_SIZE: "2",
-  });
+  const config = await mysqlTestConfig(mysql, 2);
   const pool = createDbPool(config);
   const probe = "SELECT @@session.time_zone AS session_zone, @@global.time_zone AS server_zone";
   const expected = { session_zone: "+00:00", server_zone: "+09:00" };
@@ -20,6 +18,8 @@ it("keeps migrations, pooled operations and new connections in UTC on a +09:00 M
     const migration = await createMigrationConnection(config);
     try {
       expect((await migration.query<RowDataPacket[]>(probe))[0][0]).toEqual(expected);
+      const [tls] = await migration.query<RowDataPacket[]>("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+      expect(tls[0].Value).toBeTruthy();
       await migration.query(`
         CREATE TABLE pending_mail (next_attempt_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3));
         INSERT INTO pending_mail () VALUES ();
@@ -28,6 +28,8 @@ it("keeps migrations, pooled operations and new connections in UTC on a +09:00 M
       await migration.end();
     }
     expect((await pool.query<RowDataPacket[]>(probe))[0][0]).toEqual(expected);
+    const [tls] = await pool.query<RowDataPacket[]>("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+    expect(tls[0].Value).toBeTruthy();
     const first = await pool.getConnection();
     try {
       expect((await first.query<RowDataPacket[]>(probe))[0][0]).toEqual(expected);

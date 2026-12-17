@@ -9,6 +9,7 @@ export interface DbConfig {
   database: string;
   ssl: boolean;
   sslRejectUnauthorized: boolean;
+  sslCa?: string;
   connectionLimit: number;
 }
 
@@ -42,7 +43,10 @@ function dbOptions(config: DbConfig): PoolOptions {
     password: config.password,
     database: config.database,
     timezone: "Z",
-    ssl: config.ssl ? { rejectUnauthorized: config.sslRejectUnauthorized } : undefined,
+    ssl: config.ssl ? {
+      rejectUnauthorized: config.sslRejectUnauthorized,
+      ...(config.sslCa ? { ca: config.sslCa } : {}),
+    } : undefined,
     waitForConnections: true,
     connectionLimit: config.connectionLimit,
   };
