@@ -1,4 +1,5 @@
-import { createConnection, createPool, type Connection, type Pool, type PoolOptions } from "mysql2/promise";
+import { createPool, type PoolOptions, type PoolConnection } from "mysql2";
+import { createConnection, type Connection, type Pool } from "mysql2/promise";
 
 export interface DbConfig {
   host: string;
@@ -40,16 +41,46 @@ function dbOptions(config: DbConfig): PoolOptions {
     user: config.user,
     password: config.password,
     database: config.database,
+    timezone: "Z",
     ssl: config.ssl ? { rejectUnauthorized: config.sslRejectUnauthorized } : undefined,
     waitForConnections: true,
     connectionLimit: config.connectionLimit,
   };
 }
 
+// Client timezone only controls JS Date conversion. MySQL also needs a UTC
+// session for TIMESTAMP defaults and comparisons against UTC_TIMESTAMP().
+const setUtc = "SET SESSION time_zone = '+00:00'";
+
 export function createDbPool(config: DbConfig = loadDbConfig()): Pool {
-  return createPool(dbOptions(config));
+  const pool = createPool(dbOptions(config));
+  // mysql2's query, execute and explicit getConnection all acquire through
+  // this callback pool. The 'connection' event cannot await initialization.
+  const acquire = pool.getConnection.bind(pool);
+  const initialized = new WeakSet<PoolConnection>();
+  pool.getConnection = (done) => {
+    acquire((error, connection) => {
+      if (error || initialized.has(connection)) return done(error, connection);
+      connection.query(setUtc, (setupError) => {
+        if (setupError) {
+          connection.destroy();
+          return done(setupError, connection);
+        }
+        initialized.add(connection);
+        done(null, connection);
+      });
+    });
+  };
+  return pool.promise();
 }
 
-export function createMigrationConnection(config: DbConfig = loadDbConfig()): Promise<Connection> {
-  return createConnection({ ...dbOptions(config), multipleStatements: true });
+export async function createMigrationConnection(config: DbConfig = loadDbConfig()): Promise<Connection> {
+  const connection = await createConnection({ ...dbOptions(config), multipleStatements: true });
+  try {
+    await connection.query(setUtc);
+    return connection;
+  } catch (error) {
+    connection.destroy();
+    throw error;
+  }
 }
