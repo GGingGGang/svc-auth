@@ -29,7 +29,7 @@ k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) �
 | GET | `/account` | `Authorization: Bearer <access-token>` 필수 → 본인 이메일·표시 이름·시간대 조회 |
 | PATCH | `/account` | 본인 `display_name` 및/또는 `timezone` 수정. 잘못된 값은 400 |
 | GET | `/account/planning` | Bearer 인증 후 본인의 기본 계획 시간과 현재 계정 시간대 조회 |
-| PUT | `/account/planning` | Bearer 인증 후 기본 계획 시간 전체 교체 또는 `{"reset":true}`로 초기화. 성공 시 조회와 같은 형식으로 200 반환 |
+| PUT | `/account/planning` | Bearer 인증 후 기본 계획 시간과 선택 요일 저장 또는 `{"reset":true}`로 초기화. 성공 시 조회와 같은 형식으로 200 반환 |
 | POST | `/password/change` | `{current_password, new_password}` 재인증 후 변경, 기존 access/refresh 인증 폐기 |
 | GET | `/introspect` | JWT 서명·계정 상태·`credential_version` 확인. 자격 증명 변경 전 토큰은 401 |
 
@@ -102,10 +102,14 @@ OTEL_EXPORTER_OTLP_PROTOCOL=grpc       # OTLPTraceExporter(grpc) 고정
 `GET /account/planning`과 `PUT /account/planning`은 본인의 기본 계획 시간을 반환한다. 설정 전이나 초기화 후의 예시는 다음과 같다.
 
 ```json
-{"start_time":"09:00","end_time":"18:00","duration_minutes":60,"timezone":"Asia/Seoul"}
+{"start_time":"09:00","end_time":"18:00","duration_minutes":60,"weekdays":[1,2,3,4,5,6,7],"timezone":"Asia/Seoul"}
 ```
 
-PUT에는 `start_time`, `end_time`, `duration_minutes` 세 필드만 보내거나 `{"reset":true}`만 보낸다. 시간은 같은 날의 24시간제 `HH:MM`이며 00:00부터 23:59까지다. 시작은 종료보다 빨라야 하며 길이는 구간 이내에서 1~720분의 정수로 지정한다. 문자열로 보낸 숫자나 추가 필드는 400이다. 인증 실패·미인증 이메일·비활성 계정·이전 인증 버전은 401이다.
+PUT에는 필수 필드 `start_time`, `end_time`, `duration_minutes`와 선택 필드 `weekdays`를 보내거나 `{"reset":true}`만 보낸다. 시간은 같은 날의 24시간제 `HH:MM`이며 00:00부터 23:59까지다. 시작은 종료보다 빨라야 하며 길이는 구간 이내에서 1~720분의 정수로 지정한다. 문자열로 보낸 숫자나 추가 필드는 400이다. 인증 실패·미인증 이메일·비활성 계정·이전 인증 버전은 401이다.
+
+`weekdays`는 월요일 1부터 일요일 7까지 중복 없이 하나 이상 지정한다. 평일은 `[1,2,3,4,5]`, 주말은 `[6,7]`, 월·수·금은 `[1,3,5]`다. 두 API의 성공 응답에는 항상 오름차순 배열이 포함된다. 저장할 때 요일을 생략하면 같은 계정의 최신 요일을 유지한다. 기존 설정에 요일이 없거나 초기화하면 매일로 적용된다.
+
+기존 `users.planning` JSON을 사용하므로 추가 마이그레이션은 없다. 이전 auth 서버는 요일이 포함된 JSON을 읽을 수 없으므로 모든 auth 서버를 업데이트한 후 요일 선택 UI를 활성화한다.
 
 시간대는 계정의 현재 값을 사용한다. 예를 들어 계정 시간대를 바꾸면 09:00 시작은 새 시간대의 09:00을 뜻한다. 기기별로 동시에 저장하면 마지막으로 커밋한 세 값이 함께 적용된다. 초기화해도 계정 시간대는 바뀌지 않는다.
 

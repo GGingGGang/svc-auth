@@ -215,6 +215,15 @@ describe("OpenAPI spec", () => {
       "/sessions/{familyId}",
     ]);
     expect(Object.keys(spec.paths["/account/planning"]).sort()).toEqual(["get", "put"]);
+    const planning = spec.paths["/account/planning"];
+    for (const method of [planning.get, planning.put]) {
+      const result = method.responses["200"].content["application/json"].schema;
+      expect(result.required).toContain("weekdays");
+      expect(result.properties.weekdays).toMatchObject({ minItems: 1, maxItems: 7, uniqueItems: true });
+    }
+    const body = planning.put.requestBody.content["application/json"].schema;
+    expect(body.properties.weekdays.items).toMatchObject({ type: "integer", minimum: 1, maximum: 7 });
+    expect(body.oneOf[0].required).toEqual(["start_time", "end_time", "duration_minutes"]);
 
     await app.close();
   });

@@ -8,15 +8,25 @@ interface Planning {
   start_time: string;
   end_time: string;
   duration_minutes: number;
+  weekdays?: number[];
 }
 
-const defaults: Planning = { start_time: "09:00", end_time: "18:00", duration_minutes: 60 };
+const everyDay = [1, 2, 3, 4, 5, 6, 7];
+const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays: everyDay };
 const clock = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
 const timeSchema = { type: "string", pattern: clock.source };
-const fields = {
+const hours = {
   start_time: timeSchema,
   end_time: timeSchema,
   duration_minutes: { type: "integer", minimum: 1, maximum: 720 },
+};
+const fields = {
+  ...hours,
+  weekdays: {
+    type: "array", minItems: 1, maxItems: 7, uniqueItems: true,
+    items: { type: "integer", minimum: 1, maximum: 7 },
+    description: "ISO weekdays (Monday 1 through Sunday 7). Omit on PUT to keep the saved selection.",
+  },
 };
 const response = {
   200: {
@@ -31,12 +41,21 @@ function minutes(value: string): number {
 }
 
 function isPlanning(value: unknown): value is Planning {
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 3) return false;
-  const { start_time, end_time, duration_minutes } = value as Partial<Planning>;
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !Object.hasOwn(fields, key))) return false;
+  const { start_time, end_time, duration_minutes, weekdays } = value as Partial<Planning>;
+  if (weekdays !== undefined && (!Array.isArray(weekdays) || weekdays.length < 1 || weekdays.length > 7
+      || !weekdays.every(day => Number.isInteger(day) && day >= 1 && day <= 7)
+      || new Set(weekdays).size !== weekdays.length)) return false;
   return typeof start_time === "string" && clock.test(start_time)
     && typeof end_time === "string" && clock.test(end_time)
     && typeof duration_minutes === "number" && Number.isInteger(duration_minutes)
     && duration_minutes >= 1 && duration_minutes <= 720 && duration_minutes <= minutes(end_time) - minutes(start_time);
+}
+
+function readPlanning(stored: unknown) {
+  const value = stored ?? defaults;
+  if (!isPlanning(value)) throw new Error("Invalid stored planning hours");
+  return { ...value, weekdays: (value.weekdays ?? everyDay).toSorted((a, b) => a - b) };
 }
 
 const activeAccount = `FROM users WHERE id = UUID_TO_BIN(?) AND credential_version = ?
@@ -49,16 +68,23 @@ async function savePlanning(pool: Pool, claims: OwnAccessClaims, value: Planning
   try {
     await conn.beginTransaction();
     const [rows] = await conn.execute<RowDataPacket[]>(
-      `SELECT timezone ${activeAccount} FOR UPDATE`, [claims.userId, claims.credentialVersion],
+      `SELECT timezone, planning ${activeAccount} FOR UPDATE`, [claims.userId, claims.credentialVersion],
     );
     if (!rows[0]) {
       await conn.rollback();
       return null;
     }
+    // Merge omitted days from the locked row, never from an earlier GET.
+    const planning = value === null ? defaults : {
+      ...value,
+      weekdays: value.weekdays?.toSorted((a, b) => a - b) ?? readPlanning(rows[0].planning).weekdays,
+    };
+    // Keep the original JSON shape for all-day selections during rollout.
+    const stored = planning.weekdays.length === 7 ? { ...planning, weekdays: undefined } : planning;
     await conn.execute("UPDATE users SET planning = ? WHERE id = UUID_TO_BIN(?)",
-      [value === null ? null : JSON.stringify(value), claims.userId]);
+      [value === null ? null : JSON.stringify(stored), claims.userId]);
     await conn.commit();
-    return { ...(value ?? defaults), timezone: rows[0].timezone };
+    return { ...planning, timezone: rows[0].timezone };
   } catch (err) {
     await conn.rollback();
     throw err;
@@ -80,9 +106,7 @@ export function registerPlanningRoutes(
     );
     const row = rows[0];
     if (!row) return reply.code(401).send({ error: "unauthorized" });
-    const planning = row.planning ?? defaults;
-    if (!isPlanning(planning)) throw new Error("Invalid stored planning hours");
-    return { ...planning, timezone: row.timezone };
+    return { ...readPlanning(row.planning), timezone: row.timezone };
   });
 
   app.put<{ Body: Planning | { reset: true } }>("/account/planning", {
@@ -92,7 +116,7 @@ export function registerPlanningRoutes(
         type: "object", additionalProperties: false,
         properties: { ...fields, reset: { type: "boolean", enum: [true] } },
         oneOf: [
-          { required: Object.keys(fields), maxProperties: 3 },
+          { required: Object.keys(hours), not: { required: ["reset"] } },
           { required: ["reset"], maxProperties: 1 },
         ],
       },
