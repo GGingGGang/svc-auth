@@ -49,27 +49,34 @@ it("upgrades existing accounts and isolates planning across devices, concurrent 
     const get = (headers = second) => app.inject({ method: "GET", url, headers });
     const put = (payload: object, headers = first) => app.inject({ method: "PUT", url, headers, payload });
     const weekdays = [1, 2, 3, 4, 5, 6, 7];
-    const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays, timezone: "Asia/Seoul" };
+    const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays, buffer_minutes: 0, timezone: "Asia/Seoul" };
     const morning = { start_time: "07:00", end_time: "10:00", duration_minutes: 30 };
     const evening = { start_time: "19:30", end_time: "21:00", duration_minutes: 45 };
     expect((await get()).json()).toEqual(defaults);
     await pool.execute("UPDATE users SET planning = ? WHERE id = UUID_TO_BIN(?)", [JSON.stringify(morning), alice]);
-    expect((await get()).json()).toEqual({ ...morning, weekdays, timezone: "Asia/Seoul" });
-    expect((await put({ ...morning, weekdays: [7, 6] })).json()).toEqual({ ...morning, weekdays: [6, 7], timezone: "Asia/Seoul" });
-    expect((await put(evening, second)).json()).toEqual({ ...evening, weekdays: [6, 7], timezone: "Asia/Seoul" });
+    expect((await get()).json()).toEqual({ ...defaults, ...morning });
+    expect((await put({ ...morning, weekdays: [7, 6] })).json()).toEqual({ ...defaults, ...morning, weekdays: [6, 7] });
+    expect((await put({ ...evening, buffer_minutes: 120 }, second)).json()).toEqual({
+      ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "Asia/Seoul",
+    });
     expect((await get(other)).json()).toEqual(defaults);
     const profile = await app.inject({ method: "PATCH", url: "/account", headers: second, payload: { timezone: "UTC" } });
     expect(profile.statusCode).toBe(200);
-    expect((await get()).json()).toEqual({ ...evening, weekdays: [6, 7], timezone: "UTC" });
+    expect((await get()).json()).toEqual({ ...evening, weekdays: [6, 7], buffer_minutes: 120, timezone: "UTC" });
+    expect((await put({ ...evening, buffer_minutes: 0 })).statusCode).toBe(200);
+    const [cleared] = await pool.execute<RowDataPacket[]>("SELECT planning FROM users WHERE id = UUID_TO_BIN(?)", [alice]);
+    expect(cleared[0].planning).toEqual({ ...evening, weekdays: [6, 7] });
     expect((await put({ reset: true })).json()).toEqual({ ...defaults, timezone: "UTC" });
     expect((await get()).json()).toEqual({ ...defaults, timezone: "UTC" });
     const selected = [1, 3, 5];
-    const writes = await Promise.all([put({ ...morning, weekdays: selected }), put(evening, second)]);
-    expect(writes[0].json()).toEqual({ ...morning, weekdays: selected, timezone: "UTC" });
-    expect(writes[1].json()).toMatchObject({ ...evening, timezone: "UTC" });
+    const writes = await Promise.all([put({ ...morning, weekdays: selected }), put({ ...evening, buffer_minutes: 15 }, second)]);
+    expect(writes[0].json()).toMatchObject({ ...morning, weekdays: selected, timezone: "UTC" });
+    expect([0, 15]).toContain(writes[0].json().buffer_minutes);
+    expect(writes[1].json()).toMatchObject({ ...evening, buffer_minutes: 15, timezone: "UTC" });
     expect([weekdays, selected]).toContainEqual(writes[1].json().weekdays);
     const saved = (await get()).json();
     expect(saved.weekdays).toEqual(selected);
+    expect(saved.buffer_minutes).toBe(15);
     expect(writes.map(result => result.json())).toContainEqual(saved);
 
     const lock = await pool.getConnection();

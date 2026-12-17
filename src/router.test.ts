@@ -219,9 +219,12 @@ describe("OpenAPI spec", () => {
     for (const method of [planning.get, planning.put]) {
       const result = method.responses["200"].content["application/json"].schema;
       expect(result.required).toContain("weekdays");
+      expect(result.required).toContain("buffer_minutes");
+      expect(result.properties.buffer_minutes).toMatchObject({ type: "integer", minimum: 0, maximum: 120 });
       expect(result.properties.weekdays).toMatchObject({ minItems: 1, maxItems: 7, uniqueItems: true });
     }
     const body = planning.put.requestBody.content["application/json"].schema;
+    expect(body.properties.buffer_minutes).toMatchObject({ type: "integer", minimum: 0, maximum: 120 });
     expect(body.properties.weekdays.items).toMatchObject({ type: "integer", minimum: 1, maximum: 7 });
     expect(body.oneOf[0].required).toEqual(["start_time", "end_time", "duration_minutes"]);
 

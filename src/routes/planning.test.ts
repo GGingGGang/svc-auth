@@ -38,16 +38,16 @@ async function fixture() {
 it("reads defaults and the current timezone, writes only planning and resets to SQL NULL", async ({ onTestFinished }) => {
   const { app, pool, conn, get, put } = await fixture();
   onTestFinished(() => app.close());
-  expect((await get()).json()).toEqual({ ...defaults, weekdays, timezone });
+  expect((await get()).json()).toEqual({ ...defaults, weekdays, buffer_minutes: 0, timezone });
   expect(pool.execute).toHaveBeenCalledWith(expect.stringContaining("credential_version = ?"), ["alice", 3]);
   const plan = { start_time: "00:00", end_time: "12:00", duration_minutes: 720 };
-  expect((await put(plan)).json()).toEqual({ ...plan, weekdays, timezone });
+  expect((await put(plan)).json()).toEqual({ ...plan, weekdays, buffer_minutes: 0, timezone });
   expect(conn.execute).toHaveBeenNthCalledWith(1, expect.stringContaining("FOR UPDATE"), ["alice", 3]);
   expect(conn.execute).toHaveBeenNthCalledWith(2, expect.stringContaining("SET planning = ?"), [JSON.stringify(plan), "alice"]);
   pool.execute.mockResolvedValueOnce([[{ planning: plan, timezone: "UTC" }]]);
-  expect((await get()).json()).toEqual({ ...plan, weekdays, timezone: "UTC" });
+  expect((await get()).json()).toEqual({ ...plan, weekdays, buffer_minutes: 0, timezone: "UTC" });
   expect((await put({ start_time: "23:58", end_time: "23:59", duration_minutes: 1 })).statusCode).toBe(200);
-  expect((await put({ reset: true })).json()).toEqual({ ...defaults, weekdays, timezone });
+  expect((await put({ reset: true })).json()).toEqual({ ...defaults, weekdays, buffer_minutes: 0, timezone });
   expect(conn.execute).toHaveBeenLastCalledWith(expect.any(String), [null, "alice"]);
   expect(conn.commit).toHaveBeenCalledTimes(3);
   expect(conn.release).toHaveBeenCalledTimes(3);
@@ -57,21 +57,45 @@ it("sorts ISO weekdays and preserves the latest locked selection when an older c
   const { app, pool, conn, get, put } = await fixture();
   onTestFinished(() => app.close());
   const plan = { ...defaults, weekdays: [1, 3, 5] };
-  expect((await put({ ...defaults, weekdays: [5, 1, 3] })).json()).toEqual({ ...plan, timezone });
+  expect((await put({ ...defaults, weekdays: [5, 1, 3] })).json()).toEqual({ ...plan, buffer_minutes: 0, timezone });
   expect(conn.execute).toHaveBeenLastCalledWith(expect.any(String), [JSON.stringify(plan), "alice"]);
   pool.execute.mockResolvedValueOnce([[{ planning: { ...defaults, weekdays: [3, 1, 5] }, timezone }]]);
-  expect((await get()).json()).toEqual({ ...plan, timezone });
+  expect((await get()).json()).toEqual({ ...plan, buffer_minutes: 0, timezone });
   const latest = { ...defaults, weekdays: [6, 7] };
   conn.execute.mockResolvedValueOnce([[{ planning: latest, timezone }]]);
   const edit = { ...defaults, duration_minutes: 15 };
-  expect((await put(edit)).json()).toEqual({ ...edit, weekdays: [6, 7], timezone });
+  expect((await put(edit)).json()).toEqual({ ...edit, weekdays: [6, 7], buffer_minutes: 0, timezone });
   expect(conn.execute).toHaveBeenNthCalledWith(3, expect.stringMatching(/SELECT timezone, planning .*FOR UPDATE/s), ["alice", 3]);
   expect(conn.execute).toHaveBeenLastCalledWith(expect.any(String), [JSON.stringify({ ...edit, weekdays: [6, 7] }), "alice"]);
   for (const days of [[1], [1, 2, 3, 4, 5], weekdays]) {
-    expect((await put({ ...defaults, weekdays: days })).json()).toEqual({ ...defaults, weekdays: days, timezone });
+    expect((await put({ ...defaults, weekdays: days })).json()).toEqual({ ...defaults, weekdays: days, buffer_minutes: 0, timezone });
   }
   conn.execute.mockResolvedValueOnce([[{ planning: latest, timezone }]]);
-  expect((await put({ reset: true })).json()).toEqual({ ...defaults, weekdays, timezone });
+  expect((await put({ reset: true })).json()).toEqual({ ...defaults, weekdays, buffer_minutes: 0, timezone });
+  expect(conn.execute).toHaveBeenLastCalledWith(expect.any(String), [null, "alice"]);
+});
+
+it("merges days and buffer independently and removes a zero buffer from stored JSON", async ({ onTestFinished }) => {
+  const { app, pool, conn, get, put } = await fixture();
+  onTestFinished(() => app.close());
+  const weekend = { ...defaults, weekdays: [6, 7] };
+  const saved = { ...weekend, buffer_minutes: 120 };
+  pool.execute.mockResolvedValueOnce([[{ planning: saved, timezone }]]);
+  expect((await get()).json()).toEqual({ ...saved, timezone });
+  for (const [payload, expected] of [
+    [defaults, saved],
+    [{ ...defaults, weekdays: [1] }, { ...saved, weekdays: [1] }],
+    [{ ...defaults, buffer_minutes: 1 }, { ...weekend, buffer_minutes: 1 }],
+    [{ ...defaults, buffer_minutes: 0 }, { ...weekend, buffer_minutes: 0 }],
+  ] as const) {
+    conn.execute.mockResolvedValueOnce([[{ planning: saved, timezone }]]);
+    expect((await put(payload)).json()).toEqual({ ...expected, timezone });
+    expect(JSON.parse(conn.execute.mock.lastCall![1][0])).toEqual(expected.buffer_minutes ? expected : weekend);
+  }
+  conn.execute.mockResolvedValueOnce([[{ planning: weekend, timezone }]]);
+  expect((await put({ ...defaults, buffer_minutes: 120 })).json()).toEqual({ ...saved, timezone });
+  conn.execute.mockResolvedValueOnce([[{ planning: saved, timezone }]]);
+  expect((await put({ reset: true })).json()).toEqual({ ...defaults, weekdays, buffer_minutes: 0, timezone });
   expect(conn.execute).toHaveBeenLastCalledWith(expect.any(String), [null, "alice"]);
 });
 
@@ -81,6 +105,8 @@ it("rejects partial, extra, coerced, overnight and overlong requests before writ
   for (const input of [
     null, [], {}, { reset: false }, { reset: "true" }, { reset: 1 }, { reset: true, ...defaults },
     { reset: true, weekdays }, { weekdays }, { ...defaults, weekdays, extra: true },
+    { reset: true, buffer_minutes: 0 }, { ...defaults, buffer_minutes: 1, extra: "x" }, { buffer_minutes: 10 },
+    ...[-1, 121, 0.5, null, false, true, "0", "10", [10], {}].map(buffer_minutes => ({ ...defaults, buffer_minutes })),
     ...[1, "1", null, {}, [], [1, 1], [0], [8], [1.5], ["1"], [true], [null], [[1]], [...weekdays, 1]]
       .map(weekdays => ({ ...defaults, weekdays })),
     { start_time: "09:00", end_time: "18:00" }, { ...defaults, timezone }, { ...defaults, userId: "bob" },

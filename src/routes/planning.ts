@@ -9,10 +9,11 @@ interface Planning {
   end_time: string;
   duration_minutes: number;
   weekdays?: number[];
+  buffer_minutes?: number;
 }
 
 const everyDay = [1, 2, 3, 4, 5, 6, 7];
-const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays: everyDay };
+const defaults = { start_time: "09:00", end_time: "18:00", duration_minutes: 60, weekdays: everyDay, buffer_minutes: 0 };
 const clock = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
 const timeSchema = { type: "string", pattern: clock.source };
 const hours = {
@@ -22,6 +23,10 @@ const hours = {
 };
 const fields = {
   ...hours,
+  buffer_minutes: {
+    type: "integer", minimum: 0, maximum: 120,
+    description: "Minimum gap in minutes before and after confirmed timed events. Omit on PUT to keep the saved gap.",
+  },
   weekdays: {
     type: "array", minItems: 1, maxItems: 7, uniqueItems: true,
     items: { type: "integer", minimum: 1, maximum: 7 },
@@ -42,7 +47,9 @@ function minutes(value: string): number {
 
 function isPlanning(value: unknown): value is Planning {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !Object.hasOwn(fields, key))) return false;
-  const { start_time, end_time, duration_minutes, weekdays } = value as Partial<Planning>;
+  const { start_time, end_time, duration_minutes, weekdays, buffer_minutes } = value as Partial<Planning>;
+  if (buffer_minutes !== undefined && (!Number.isInteger(buffer_minutes)
+      || buffer_minutes < fields.buffer_minutes.minimum || buffer_minutes > fields.buffer_minutes.maximum)) return false;
   if (weekdays !== undefined && (!Array.isArray(weekdays) || weekdays.length < 1 || weekdays.length > 7
       || !weekdays.every(day => Number.isInteger(day) && day >= 1 && day <= 7)
       || new Set(weekdays).size !== weekdays.length)) return false;
@@ -55,7 +62,11 @@ function isPlanning(value: unknown): value is Planning {
 function readPlanning(stored: unknown) {
   const value = stored ?? defaults;
   if (!isPlanning(value)) throw new Error("Invalid stored planning hours");
-  return { ...value, weekdays: (value.weekdays ?? everyDay).toSorted((a, b) => a - b) };
+  return {
+    ...value,
+    weekdays: (value.weekdays ?? everyDay).toSorted((a, b) => a - b),
+    buffer_minutes: value.buffer_minutes ?? defaults.buffer_minutes,
+  };
 }
 
 const activeAccount = `FROM users WHERE id = UUID_TO_BIN(?) AND credential_version = ?
@@ -74,13 +85,19 @@ async function savePlanning(pool: Pool, claims: OwnAccessClaims, value: Planning
       await conn.rollback();
       return null;
     }
-    // Merge omitted days from the locked row, never from an earlier GET.
+    // Merge only the optional fields omitted by older clients from the locked row.
+    const previous = value === null ? defaults : readPlanning(rows[0].planning);
     const planning = value === null ? defaults : {
       ...value,
-      weekdays: value.weekdays?.toSorted((a, b) => a - b) ?? readPlanning(rows[0].planning).weekdays,
+      weekdays: value.weekdays?.toSorted((a, b) => a - b) ?? previous.weekdays,
+      buffer_minutes: value.buffer_minutes ?? previous.buffer_minutes,
     };
-    // Keep the original JSON shape for all-day selections during rollout.
-    const stored = planning.weekdays.length === 7 ? { ...planning, weekdays: undefined } : planning;
+    // Keep old JSON shapes when optional fields are at their defaults.
+    const stored = {
+      ...planning,
+      weekdays: planning.weekdays.length === 7 ? undefined : planning.weekdays,
+      buffer_minutes: planning.buffer_minutes === 0 ? undefined : planning.buffer_minutes,
+    };
     await conn.execute("UPDATE users SET planning = ? WHERE id = UUID_TO_BIN(?)",
       [value === null ? null : JSON.stringify(stored), claims.userId]);
     await conn.commit();
