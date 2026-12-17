@@ -313,68 +313,66 @@ export async function labelSessionForUser(
   return Number(updated) === 1;
 }
 
-export async function revokeOtherSessions(redis: Redis, userId: string, currentSessionId: string | undefined, credentialVersion: number): Promise<number> {
-  if (!currentSessionId) return 0;
-  return Number(await redis.eval(`
-    local revoked = 0
-    for _, familyId in ipairs(redis.call('SMEMBERS', KEYS[1])) do
-      if familyId ~= ARGV[1] then
-        local key = 'auth:session:' .. familyId
-        local raw = redis.call('GET', key)
-        if not raw then
-          redis.call('SREM', KEYS[1], familyId)
-        else
-          local session = cjson.decode(raw)
-          local version = session.credential_version or 0
-          if session.user_id == ARGV[2] and type(version) == 'number' and version <= tonumber(ARGV[3]) then
-            local family = 'auth:rtfam:' .. familyId
-            for _, member in ipairs(redis.call('SMEMBERS', family)) do redis.call('DEL', 'auth:refresh:' .. member) end
-            redis.call('DEL', family, key)
-            redis.call('SREM', KEYS[1], familyId)
-            revoked = revoked + 1
+// The reverse index is a lookup hint, not proof of ownership. Session metadata
+// can expire independently; all refresh records in a family share its owner
+// and credential version. Check and clean up in the same Redis turn.
+const REVOKE_INDEXED_LUA = `
+local owner, mode, version, keep = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
+local function shouldRevoke(record)
+  if mode == 'all' then return true end
+  local v = record.credential_version
+  if v == nil then v = 0 end
+  if mode == 'before' then return type(v) ~= 'number' or v < version end
+  return type(v) == 'number' and v <= version
+end
+
+local revoked = 0
+for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+  if mode ~= 'others' or id ~= keep then
+    local sessionKey = 'auth:session:' .. id
+    local family = 'auth:rtfam:' .. id
+    local raw = redis.call('GET', sessionKey)
+    local record = raw and cjson.decode(raw)
+    local members
+    if not record then
+      members = redis.call('SMEMBERS', family)
+      for _, member in ipairs(members) do
+        local token = redis.call('GET', 'auth:refresh:' .. member)
+        if token then
+          local refresh = cjson.decode(token)
+          if refresh.family_id == id then
+            record = refresh
+            break
           end
         end
       end
     end
-    return revoked
-  `, 1, userFamKey(userId), currentSessionId, userId, credentialVersion));
-}
-
-export async function revokeSessionsBeforeVersion(redis: Redis, userId: string, credentialVersion: number): Promise<number> {
-  return Number(await redis.eval(`
-    local families = redis.call('SMEMBERS', KEYS[1])
-    local revoked = 0
-    for _, familyId in ipairs(families) do
-      local sessionKey = 'auth:session:' .. familyId
-      local rawSession = redis.call('GET', sessionKey)
-      local sessionVersion = 0
-      if rawSession then
-        local session = cjson.decode(rawSession)
-        sessionVersion = session.credential_version or 0
-      end
-      if not rawSession or type(sessionVersion) ~= 'number' or sessionVersion < tonumber(ARGV[1]) then
-      local family = 'auth:rtfam:' .. familyId
-      for _, member in ipairs(redis.call('SMEMBERS', family)) do
+    if not record or record.user_id ~= owner then
+      redis.call('SREM', KEYS[1], id)
+    elseif shouldRevoke(record) then
+      for _, member in ipairs(members or redis.call('SMEMBERS', family)) do
         redis.call('DEL', 'auth:refresh:' .. member)
       end
       redis.call('DEL', family, sessionKey)
-      redis.call('SREM', KEYS[1], familyId)
+      redis.call('SREM', KEYS[1], id)
       revoked = revoked + 1
-      end
     end
-    return revoked
-  `, 1, userFamKey(userId), credentialVersion));
+  end
+end
+return revoked
+`;
+
+export async function revokeOtherSessions(redis: Redis, userId: string, currentSessionId: string | undefined, credentialVersion: number): Promise<number> {
+  if (!currentSessionId) return 0;
+  return Number(await redis.eval(REVOKE_INDEXED_LUA, 1, userFamKey(userId), userId, "others", credentialVersion, currentSessionId));
+}
+
+export async function revokeSessionsBeforeVersion(redis: Redis, userId: string, credentialVersion: number): Promise<number> {
+  return Number(await redis.eval(REVOKE_INDEXED_LUA, 1, userFamKey(userId), userId, "before", credentialVersion));
 }
 
 export async function revokeAllUserSessions(redis: Redis, userId: string): Promise<void> {
-  await redis.eval(`
-    for _, familyId in ipairs(redis.call('SMEMBERS', KEYS[1])) do
-      local family = 'auth:rtfam:' .. familyId
-      for _, member in ipairs(redis.call('SMEMBERS', family)) do redis.call('DEL', 'auth:refresh:' .. member) end
-      redis.call('DEL', family, 'auth:session:' .. familyId)
-    end
-    redis.call('DEL', KEYS[1])
-  `, 1, userFamKey(userId));
+  await redis.eval(REVOKE_INDEXED_LUA, 1, userFamKey(userId), userId, "all", 0);
 }
 
 // revokeSessionForUser backs DELETE /sessions/:familyId ("개별 폐기" /

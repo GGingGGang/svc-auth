@@ -6,7 +6,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { SigningKey } from "../keys.js";
 import { buildApp } from "../router.js";
 import { generateTestSigningKey } from "../test-support/signing-key.js";
-import { issueTokenPair, listSessions, refreshTokenOwner, revokeSessionForUser, rotateRefreshToken, signAccessToken, type TokenEnv } from "../tokens.js";
+import {
+  issueTokenPair, listSessions, refreshTokenOwner, revokeAllUserSessions, revokeOtherSessions,
+  revokeSessionForUser, revokeSessionsBeforeVersion, rotateRefreshToken, signAccessToken, type TokenEnv,
+} from "../tokens.js";
 
 // Stub the active account version query. Real logins
 // are simulated with issueTokenPair() directly rather than going through
@@ -43,6 +46,54 @@ describe("session management (GET/PATCH/DELETE /sessions)", () => {
   function bearer(userId: string): Promise<string> {
     return signAccessToken(userId, signingKey, tokenEnv).then((r) => r.token);
   }
+
+  it.each(["all", "before", "others"])("scopes %s cleanup to owned families even with stale index entries", async mode => {
+    const issue = (familyId: string, userId = "alice", credentialVersion = 0) =>
+      issueTokenPair({ redis, signingKey, tokenEnv, userId, familyId, credentialVersion });
+    const own = await issue("own");
+    const orphan = await issue("orphan");
+    const newer = await issue("newer", "alice", 1);
+    const current = await issue("current");
+    const foreign = await issue("foreign", "bob");
+    const foreignOrphan = await issue("foreign-orphan", "bob");
+    await redis.del("auth:session:orphan", "auth:session:newer", "auth:session:foreign-orphan");
+    await redis.sadd("auth:userfam:alice", "foreign", "foreign-orphan", "expired");
+    const cleanup = () => mode === "all" ? revokeAllUserSessions(redis, "alice")
+      : mode === "before" ? revokeSessionsBeforeVersion(redis, "alice", 1)
+      : revokeOtherSessions(redis, "alice", "current", 0);
+
+    const count = await cleanup();
+    if (mode !== "all") expect(count).toBe(mode === "before" ? 3 : 2);
+    const retry = await cleanup();
+    if (mode !== "all") expect(retry).toBe(0);
+    expect((await redis.smembers("auth:userfam:alice")).sort()).toEqual(
+      mode === "all" ? [] : mode === "before" ? ["newer"] : ["current", "newer"],
+    );
+    expect((await redis.smembers("auth:userfam:bob")).sort()).toEqual(["foreign", "foreign-orphan"]);
+    expect(await redis.exists("auth:session:foreign")).toBe(1);
+    const valid = async (pair: typeof own) =>
+      (await rotateRefreshToken({ redis, signingKey, tokenEnv, refreshToken: pair.refreshToken })).ok;
+    expect(await valid(own)).toBe(false);
+    expect(await valid(orphan)).toBe(false);
+    expect(await valid(current)).toBe(mode === "others");
+    expect(await valid(newer)).toBe(mode !== "all");
+    expect(await valid(foreign)).toBe(true);
+    expect(await valid(foreignOrphan)).toBe(true);
+  });
+
+  it("surfaces Redis failures and retains the pending index entry for a cleanup retry", async () => {
+    const userId = "retry-owner";
+    const pair = await issueTokenPair({ redis, signingKey, tokenEnv, userId, familyId: "retry" });
+    const family = "auth:rtfam:retry";
+    await redis.rename(family, "backup");
+    await redis.set(family, "wrong-type");
+    await expect(revokeAllUserSessions(redis, userId)).rejects.toThrow(/WRONGTYPE/i);
+    expect(await redis.sismember("auth:userfam:retry-owner", "retry")).toBe(1);
+    await redis.rename("backup", family);
+    await revokeAllUserSessions(redis, userId);
+    expect(await refreshTokenOwner(redis, pair.refreshToken)).toBeNull();
+    expect(await redis.exists("auth:userfam:retry-owner", "auth:session:retry", family)).toBe(0);
+  });
 
   it("requires a bearer token", async () => {
     const response = await app.inject({ method: "GET", url: "/sessions" });
