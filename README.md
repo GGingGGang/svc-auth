@@ -5,6 +5,12 @@
 MSA 인증 서비스 — 사용자 등록 / 로그인 / 세션 / 토큰 발급. Node.js 22 / TypeScript / Fastify 5.
 k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/auth/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 
+## Planned 2026.12.18.1
+
+- 기본 계획 시간에 `if_version`을 지정하면 다른 기기에서 변경한 값을 덮어쓰지 않고 412를 반환한다. 이전 클라이언트의 요청도 계속 처리한다.
+- 세션 폐기와 계정 삭제 시 Redis 색인의 소유자와 실제 갱신 세션의 소유자를 확인한다. MySQL 연결마다 UTC를 설정해 메일 발송 시각과 만료 계산을 맞춘다. 기존 행의 시각을 일괄 변경하지 않는다.
+- Node.js 22 Debian 13 비특권 런타임과 설치할 패키지 버전을 고정했다. 기반 이미지 갱신 시 ARM64가 포함된 새 이미지 인덱스 다이제스트를 확인하고 Trivy 검사를 다시 실행한다.
+
 ## Ports
 
 | Port | Purpose |
@@ -218,7 +224,7 @@ npm run test:integration  # 통합만 (vitest.integration.config.ts). Docker 데
 
 `src/routes/login-security.integration.test.ts` 는 MySQL+Redis testcontainers 로 로그인 rate limit, 임시 잠금·자동 해제, 동시 실패 집계를 검증한다. 매 테스트 전 `redis.flushdb()` 로 rate-limit 카운터를 초기화한다.
 
-CI: Jenkins(`services` org folder, 유닛 게이트) → Kaniko → GHCR → Trivy scan(warn) → cosign sign → deployBump → ArgoCD (배포 시 Kyverno 가 admission 에서 서명 검증, Audit). 별도로 이 repo의 `.github/workflows/test.yml` (GitHub Actions) 이 push(main)/PR 마다 유닛+통합 풀 스위트를 실행 — Jenkins 파이프라인과 병렬이며 이미지 생성 게이트에는 관여하지 않는다.
+Jenkins(`services` org folder, 유닛 게이트) → Kaniko → GHCR → Trivy 보안 검사 → cosign sign → deployBump → ArgoCD (배포 시 Kyverno 가 admission 에서 서명 검증, Audit). 별도로 이 repo의 `.github/workflows/test.yml` (GitHub Actions) 이 push(main)/PR 마다 유닛+통합 풀 스위트를 실행 — Jenkins 파이프라인과 병렬이며 이미지 생성 게이트에는 관여하지 않는다.
 
 ## Account lifecycle configuration
 
